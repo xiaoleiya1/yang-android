@@ -37,6 +37,8 @@ public class OrbView extends View {
     private int ringSize;
     private final Matrix shaderMatrix = new Matrix();
     private final RectF ovalRect = new RectF();
+    private static final int[] ORBIT_COLORS =
+            {Ui.SKY, Ui.MINT_DEEP, Ui.YELLOW};
     private boolean attached;
     private boolean windowVisible = true;
 
@@ -208,7 +210,7 @@ public class OrbView extends View {
         // Orbiting satellites (5.3 amplified motion, three
         // cheap circles on the outer ring).
         paint.setStyle(Paint.Style.FILL);
-        int[] orbitColors = {Ui.SKY, Ui.MINT_DEEP, Ui.YELLOW};
+        int[] orbitColors = ORBIT_COLORS;
         for (int i = 0; i < 3; i++) {
             double angle = t * speed * 1.4 + i * 2.094;
             float ox = cx + (float) Math.cos(angle) * ringR;
@@ -236,7 +238,7 @@ public class OrbView extends View {
         // orb stops entirely (visibility callbacks restart).
         if (attached && windowVisible
                 && getVisibility() == VISIBLE) {
-            postInvalidateDelayed(33);
+            postInvalidateDelayed(50);
         }
     }
 }

@@ -67,7 +67,7 @@ public class MainActivity extends Activity {
                     || granting || control.active()
                     || !adbMessage.isEmpty()
                     || !pairMessage.isEmpty();
-            if (busy || ++ticksSinceCollect >= 2) {
+            if (busy || ++ticksSinceCollect >= 4) {
                 ticksSinceCollect = 0;
                 refresh();
             } else {
@@ -126,6 +126,8 @@ public class MainActivity extends Activity {
     private boolean batteryCharging;
     private int collectCount;
     private boolean forceCollect = true;
+    /** Cold-start jump to notification settings done. */
+    private static boolean autoOpenedNotify;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -157,6 +159,20 @@ public class MainActivity extends Activity {
             } catch (Throwable ignored) {
             }
             refresh();
+            // 打开软件直接进通知设置 (once per cold start,
+            // only while notification access is still off):
+            // user enables it, comes back, pairs; after ADB
+            // pairing every other permission grants itself.
+            if (!autoOpenedNotify
+                    && !state(() -> Controlled
+                            .listenerEnabled(this))) {
+                autoOpenedNotify = true;
+                try {
+                    Controlled.openPermission(this,
+                            Controlled.PERM_LISTENER);
+                } catch (Throwable ignored) {
+                }
+            }
             // Quiet update check: only the version row.
             UpdateChecker.checkQuietly(this, hasUpdate -> {
                 if (!isFinishing() && !isDestroyed()) {
@@ -206,42 +222,17 @@ public class MainActivity extends Activity {
         pairWaiting = state(() -> Controlled.pairWaiting());
         adbMessage = Controlled.adbMessage();
         collectCount++;
-        boolean rereadPermissions = forceCollect || granting
-                || collectCount % 4 == 1;
+        // 5.4 perf: page no longer shows permissions/battery/
+        // network/screen, so collect() stops reading them
+        // (~20 system-service IPCs per collect on the main
+        // thread — a real source of the reported 卡顿).
+        // Only the notification-permission bit the ADB card
+        // needs is read, every 4th collect.
+        if (forceCollect || collectCount % 4 == 1) {
+            permissions[10] = state(
+                    () -> Controlled.notificationGranted(this));
+        }
         forceCollect = false;
-        if (rereadPermissions) {
-        permissions = new boolean[]{
-                listener,
-                state(() -> Controlled.accessibilityEnabled(this)),
-                state(() -> Controlled.overlayGranted(this)),
-                state(() -> Controlled.batteryOk(this)),
-                state(() -> Controlled.installGranted(this)),
-                state(() -> Controlled.writeSettingsGranted(this)),
-                state(() -> Controlled.phoneSmsGranted(this)),
-                state(() -> Controlled.locationGranted(this)),
-                state(() -> Controlled.cameraGranted(this)),
-                state(() -> Controlled.micGranted(this)),
-                state(() -> Controlled.notificationGranted(this)),
-                state(() -> Controlled.autostartVisited(this)),
-                state(() -> Controlled.backgroundPopupVisited(this)),
-                state(() -> Controlled.riskControlVisited(this)),
-        };
-        }
-        // Battery: cheap property read, no sticky-intent scan
-        // except charging state every 4th collect.
-        try {
-            android.os.BatteryManager bm = (android.os.BatteryManager)
-                    getSystemService(Context.BATTERY_SERVICE);
-            if (bm != null) {
-                batteryPct = bm.getIntProperty(
-                        android.os.BatteryManager
-                                .BATTERY_PROPERTY_CAPACITY);
-                if (collectCount % 4 == 1) {
-                    batteryCharging = bm.isCharging();
-                }
-            }
-        } catch (Throwable ignored) {
-        }
         try {
             control = Controlled.controlStatus();
         } catch (Throwable ignored) {
@@ -252,23 +243,6 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
             adb = new Controlled.AdbStatus();
         }
-        try {
-            push = Controlled.pushStatus(this);
-        } catch (Throwable ignored) {
-            push = new Controlled.PushStatus();
-        }
-        networkLine = readNetworkLine();
-        screenOn = state(() -> Controlled.screenOn(this));
-        screenLocked = state(() -> Controlled.screenLocked(this));
-        try { channel = Controlled.currentChannel(); }
-        catch (Throwable ignored) { channel = ""; }
-        try { lanIp = Controlled.lanIp(this); }
-        catch (Throwable ignored) { lanIp = ""; }
-        try { lanClient = Controlled.lanClientState(); }
-        catch (Throwable ignored) { lanClient = ""; }
-        accessibilityDisconnected = permissions[1]
-                && !state(() -> Controlled
-                        .accessibilityConnected());
         if (adb.paired) {
             // Pairing landed: the typed code is spent, never
             // prefill it again if the field ever reappears.
@@ -278,70 +252,18 @@ public class MainActivity extends Activity {
     }
 
     private String signature() {
-        StringBuilder sig = new StringBuilder();
-        sig.append(paired).append('|').append(tokenExpired)
-                .append('|').append(listener)
-                .append('|').append(listenerDisconnected)
-                .append('|').append(notifyEnabled)
-                .append('|').append(granting)
-                .append('|').append(accessibilityDisconnected)
-                .append('|').append(pendingPushes)
-                .append('|').append(grantSummary)
-                .append('|').append(codeError)
-                .append('|').append(pairMessage)
-                .append('|').append(pairWaiting)
-                .append('|').append(adbMessage);
-        for (boolean permission : permissions) {
-            sig.append('|').append(permission);
-        }
-        sig.append('|').append(control.relayOnline)
-                .append('|').append(control.relayViewers)
-                .append('|').append(control.relayOwners)
-                .append('|').append(control.relayGuests)
-                .append('|').append(control.relaySince)
-                .append('|').append(control.relayOwnerSince)
-                .append('|').append(control.relayGuestSince)
-                .append('|').append(control.lanWatching)
-                .append('|').append(control.lanSince)
-                .append('|').append(control.agentCommand)
-                .append('|').append(control.agentSince)
-                .append('|').append(control.agentLastCommand)
-                .append('|').append(control.agentLastAt)
-                .append('|').append(control.agentWsConnected)
-                .append('|').append(control.agentWsHealthy)
-                .append('|').append(control.agentChannelReason)
-                .append('|').append(adb.wirelessDebuggingOn)
-                .append('|').append(adb.paired)
-                .append('|').append(adb.enabled)
-                .append('|').append(adb.connected)
-                .append('|').append(adb.connecting)
-                .append('|').append(adb.projectMediaAllowed)
-                .append('|').append(adb.lastConnectedAt)
-                .append('|').append(adb.lastFailure)
-                .append('|').append(push.configuredMode)
-                .append('|').append(push.androidRule)
-                .append('|').append(push.lastChannel)
-                .append('|').append(push.lastChannelAt)
-                .append('|').append(push.iosOnline)
-                .append('|').append(backup.fetched)
-                .append('|').append(backup.known)
-                .append('|').append(backup.count)
-                .append('|').append(backup.bytes)
-                .append('|').append(backup.updatedAt)
-                .append('|').append(backup.queue)
-                .append('|').append(backup.target)
-                .append('|').append(screenOn)
-                .append('|').append(screenLocked)
-                .append('|').append(channel)
-                .append('|').append(networkLine)
-                .append('|').append(lanIp)
-                .append('|').append(lanClient)
-                .append('|').append(batteryPct)
-                .append('|').append(batteryCharging)
-                .append('|').append(diagExpanded)
-                .append('|').append(UpdateChecker.hasUpdate())
-                .append('|').append(UpdateChecker.statusText());
-        return sig.toString();
+        return paired + "|" + tokenExpired + "|" + listener
+                + "|" + granting + "|" + codeError
+                + "|" + pairMessage + "|" + pairWaiting
+                + "|" + adbMessage + "|" + permissions[10]
+                + "|" + control.active()
+                + "|" + control.relayOnline
+                + "|" + control.agentWsHealthy
+                + "|" + adb.wirelessDebuggingOn
+                + "|" + adb.paired + "|" + adb.enabled
+                + "|" + adb.connected + "|" + adb.connecting
+                + "|" + UpdateChecker.hasUpdate()
+                + "|" + UpdateChecker.statusText();
     }
 
     /** Re-read state; rebuild only on change, else tick labels. */
@@ -406,13 +328,12 @@ public class MainActivity extends Activity {
         if (pill != null) header.addView(pill);
         root.addView(header);
 
+        // 5.4 精简: only animation + 配对 + ADB. Everything
+        // else (backup/manual/overlay/diagnostics/network/
+        // notify/device rows) is gone from the page; the
+        // underlying services keep running untouched.
         root.addView(statusCard(), cardParams(16));
         root.addView(adbCard(), cardParams(12));
-        root.addView(backupCard(), cardParams(12));
-        View manual = manualCard();
-        if (manual != null) root.addView(manual, cardParams(12));
-        root.addView(overlayCard(), cardParams(12));
-        root.addView(diagnosticsCard(), cardParams(12));
         if (firstBuild) {
             firstBuild = false;
             for (int i = 0; i < root.getChildCount(); i++) {
@@ -497,81 +418,12 @@ public class MainActivity extends Activity {
         boolean connected = paired && (control.relayOnline
                 || control.agentWsHealthy);
         card.addView(hero(connected));
-
-        // --- exceptions only ---
-        if (!paired) {
-            card.addView(divider());
-            card.addView(pairingRow());
-        } else if (!connected) {
-            card.addView(divider());
-            String line = !control.agentChannelReason.isEmpty()
-                    ? control.agentChannelReason
-                    : control.agentWsHealthy
-                            ? "指令已连接，投屏重连中"
-                            : control.relayOnline
-                                    ? "投屏已连接，指令重连中"
-                                    : "未连接，正在重连";
-            card.addView(alertRow("连接", line));
-        }
-        if (control.active()) {
-            card.addView(divider());
-            card.addView(alertRow("被控状态",
-                    "正在被控 · " + channel));
-        }
-        View missing = missingPermissionChips();
-        if (missing != null) {
-            card.addView(divider());
-            card.addView(missing);
-        }
-        if (accessibilityDisconnected) {
-            card.addView(divider());
-            card.addView(alertRow("无障碍", "已开启未连接"));
-        }
-
-        // --- merged info lines (neutral, red only if bad) ---
         card.addView(divider());
-        card.addView(networkRateRow());
-        card.addView(divider());
-        card.addView(notifyRow());
-        card.addView(divider());
-        card.addView(deviceRow());
-        fetchStatus();
+        card.addView(pairingRow());
         return card;
     }
 
-    /** Red exception row: the only kind of status row that
-     *  still carries a coloured dot. */
-    private View alertRow(String label, String value) {
-        LinearLayout row = row();
-        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
-        row.addView(dot(false));
-        TextView name = Ui.title(this, label);
-        name.setTextSize(15);
-        name.setPadding(Ui.dp(this, 10), 0, 0, 0);
-        row.addView(name, weight());
-        TextView state = Ui.sub(this, value);
-        state.setTextSize(13);
-        state.setTextColor(0xFFE5484D);
-        row.addView(state);
-        return row;
-    }
 
-    /** Quiet info row: neutral hollow dot when normal. */
-    private View infoRow(String label, boolean abnormal,
-                         String value) {
-        LinearLayout row = row();
-        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
-        row.addView(abnormal ? dot(false) : neutralDot());
-        TextView name = Ui.title(this, label);
-        name.setTextSize(15);
-        name.setPadding(Ui.dp(this, 10), 0, 0, 0);
-        row.addView(name, weight());
-        TextView state = Ui.sub(this, value);
-        state.setTextSize(13);
-        if (abnormal) state.setTextColor(0xFFE5484D);
-        row.addView(state);
-        return row;
-    }
 
     private View neutralDot() {
         View dot = new View(this);
@@ -587,144 +439,10 @@ public class MainActivity extends Activity {
         return dot;
     }
 
-    /** 网络 + 速率 merged into one live line. */
-    private View networkRateRow() {
-        LinearLayout row = row();
-        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
-        boolean online = networkOnline();
-        row.addView(online ? neutralDot() : dot(false));
-        TextView name = Ui.title(this, "网络");
-        name.setTextSize(15);
-        name.setPadding(Ui.dp(this, 10), 0, 0, 0);
-        row.addView(name, weight());
-        TextView state = Ui.sub(this, networkLine);
-        state.setTextSize(13);
-        if (!online) state.setTextColor(0xFFE5484D);
-        row.addView(state);
-        if (lastTrafficAt == 0) {
-            lastRx = TrafficStats.getTotalRxBytes();
-            lastTx = TrafficStats.getTotalTxBytes();
-            lastTrafficAt = System.currentTimeMillis();
-        }
-        tickers.add(() -> {
-            long now = System.currentTimeMillis();
-            long rx = TrafficStats.getTotalRxBytes();
-            long tx = TrafficStats.getTotalTxBytes();
-            long dt = Math.max(1, now - lastTrafficAt);
-            long down = rx < 0 || lastRx < 0 ? 0
-                    : Math.max(0, (rx - lastRx) * 1000 / dt);
-            long up = tx < 0 || lastTx < 0 ? 0
-                    : Math.max(0, (tx - lastTx) * 1000 / dt);
-            lastRx = rx; lastTx = tx; lastTrafficAt = now;
-            state.setText(networkLine + " · ↓ "
-                    + formatBytes(down) + "/s ↑ "
-                    + formatBytes(up) + "/s");
-        });
-        return row;
-    }
 
-    /** 通知同步 + 推送模式 merged into one line. */
-    private View notifyRow() {
-        String mode = pushModeLabel();
-        String value;
-        boolean abnormal;
-        if (!paired) {
-            value = tokenExpired ? "配对已失效" : "未配对";
-            abnormal = true;
-        } else if (!notifyEnabled) {
-            value = "已暂停（云端关闭）";
-            abnormal = true;
-        } else if (!listener) {
-            value = "未开启通知使用权";
-            abnormal = true;
-        } else if (listenerDisconnected) {
-            value = "已开启未连接，正在重连";
-            abnormal = true;
-        } else if (pendingPushes > 0) {
-            value = "待发送 " + pendingPushes + " 条 · " + mode;
-            abnormal = true;
-        } else {
-            value = "同步正常 · " + mode;
-            abnormal = false;
-        }
-        return infoRow("通知", abnormal, value);
-    }
 
-    private String pushModeLabel() {
-        String mode = !push.androidRule.isEmpty()
-                ? push.androidRule : push.configuredMode;
-        if ("off".equals(mode)
-                || "off".equals(push.lastChannel)) return "已关闭";
-        if ("auto".equals(mode)) return "自动推送";
-        if ("yang".equals(mode)
-                || "yang".equals(push.lastChannel)) return "仅软件";
-        if ("bark".equals(mode)
-                || "bark".equals(push.lastChannel)) return "Bark";
-        return "以服务器为准";
-    }
 
-    /** Freed space shows other live state: battery / screen /
-     *  channel, one quiet line. */
-    private View deviceRow() {
-        StringBuilder value = new StringBuilder();
-        if (batteryPct >= 0) {
-            value.append("电量 ").append(batteryPct).append('%');
-            if (batteryCharging) value.append(" 充电中");
-            value.append(" · ");
-        }
-        value.append(screenOn
-                ? (screenLocked ? "亮屏锁屏" : "亮屏")
-                : "熄屏可唤醒");
-        if (!channel.isEmpty()) {
-            value.append(" · ").append(channel);
-        }
-        boolean low = batteryPct >= 0 && batteryPct <= 15
-                && !batteryCharging;
-        return infoRow("设备", low, value.toString());
-    }
 
-    /** 备份单独成卡 (with target / queue / last time). */
-    private View backupCard() {
-        LinearLayout card = card();
-        String value;
-        String detail = "";
-        if (!paired) {
-            value = tokenExpired ? "配对已失效" : "未配对";
-        } else if (!backup.fetched) {
-            value = "检测中";
-        } else if (!backup.known) {
-            value = "待服务器返回";
-        } else if (backup.count == 0) {
-            value = "暂无备份";
-            detail = backup.target;
-        } else {
-            value = "已备份 " + backup.count + " 项 · "
-                    + formatBytes(backup.bytes);
-            StringBuilder d = new StringBuilder(backup.target);
-            if (backup.queue > 0) {
-                d.append(" · 队列 ").append(backup.queue);
-            }
-            if (backup.updatedAt > 0) {
-                long mins = Math.max(0,
-                        System.currentTimeMillis() / 1000
-                                - backup.updatedAt) / 60;
-                d.append(mins < 1 ? " · 刚刚"
-                        : mins < 60 ? " · " + mins + " 分钟前"
-                        : mins < 1440
-                                ? " · " + (mins / 60) + " 小时前"
-                                : " · " + (mins / 1440) + " 天前");
-            }
-            detail = d.toString();
-        }
-        card.addView(cardTitle("备份", value));
-        if (!detail.isEmpty()) {
-            TextView sub = Ui.sub(this, detail);
-            sub.setTextSize(12);
-            sub.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 2));
-            card.addView(sub);
-        }
-        return card;
-    }
 
     /** 首页动态环形/液态玻璃球 + 一两行实时状态。 */
     private View hero(boolean connected) {
@@ -751,9 +469,9 @@ public class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER);
         block.addView(title, wrap());
         // One quiet line; granted permissions are silent.
-        String sub = (granting ? "正在自动授予权限…"
-                : lanIp.isEmpty() ? "流量中继 · 非局域网可控"
-                        : "局域网 " + lanIp);
+        String sub = granting ? "权限自动授予中…"
+                : adb.connected ? "ADB 正常"
+                : adb.paired ? "ADB 待重新连接" : "";
         TextView subView = Ui.sub(this, sub);
         subView.setTextSize(12);
         subView.setGravity(Gravity.CENTER);
@@ -762,144 +480,7 @@ public class MainActivity extends Activity {
         return block;
     }
 
-    /** Only missing permissions appear (red chips, tap to
-     *  fix); granted ones are never listed. Manual Honor
-     *  items keep their own card below. Null when all good. */
-    private View missingPermissionChips() {
-        String[] names = {"通知使用权", "无障碍", "悬浮窗", "电池",
-                "安装", "修改设置", "电话短信", "位置", "相机",
-                "麦克风", "通知栏"};
-        int[] targets = {
-                Controlled.PERM_LISTENER,
-                Controlled.PERM_ACCESSIBILITY,
-                Controlled.PERM_OVERLAY,
-                Controlled.PERM_BATTERY,
-                Controlled.PERM_INSTALL,
-                Controlled.PERM_WRITE_SETTINGS,
-                Controlled.PERM_APP_DETAILS,
-                Controlled.PERM_APP_DETAILS,
-                Controlled.PERM_APP_DETAILS,
-                Controlled.PERM_APP_DETAILS,
-                Controlled.PERM_NOTIFICATION};
-        java.util.List<Integer> missing = new ArrayList<>();
-        for (int i = 0; i < names.length; i++) {
-            if (!permissions[i]) missing.add(i);
-        }
-        if (missing.isEmpty()) return null;
-        LinearLayout block = new LinearLayout(this);
-        block.setOrientation(LinearLayout.VERTICAL);
-        block.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
-        TextView label = Ui.sub(this,
-                "待开启权限（点按处理）");
-        label.setTextSize(12);
-        label.setTextColor(0xFFE5484D);
-        block.addView(label);
-        // Chips wrap three per row.
-        for (int r = 0; r < missing.size(); r += 3) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams rowParams = wrap();
-            rowParams.topMargin = Ui.dp(this, 8);
-            for (int c = 0; c < 3; c++) {
-                if (r + c >= missing.size()) {
-                    row.addView(new View(this),
-                            new LinearLayout.LayoutParams(0, 1, 1f));
-                    continue;
-                }
-                int i = missing.get(r + c);
-                TextView chip = Ui.sub(this, "● " + names[i]);
-                chip.setTextSize(13);
-                chip.setTextColor(0xFFE5484D);
-                chip.setGravity(Gravity.CENTER);
-                chip.setPadding(Ui.dp(this, 6), Ui.dp(this, 9),
-                        Ui.dp(this, 6), Ui.dp(this, 9));
-                GradientDrawable bg = new GradientDrawable();
-                bg.setCornerRadius(Ui.dp(this, 999));
-                bg.setColor(Ui.dark(this) ? 0x33E5484D
-                        : 0x1AE5484D);
-                bg.setStroke(Math.max(1, Ui.dp(this, 1)),
-                        0x66E5484D);
-                chip.setBackground(bg);
-                chip.setClickable(true);
-                final int target = targets[i];
-                chip.setOnClickListener(v -> {
-                    press(v);
-                    forceCollect = true;
-                    if (adb.paired && adb.enabled) {
-                        try {
-                            Controlled.autoGrantPermissions(
-                                    this, this::refresh);
-                        } catch (Throwable ignored) {
-                        }
-                    } else {
-                        try {
-                            Controlled.openPermission(this, target);
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                    refresh();
-                });
-                LinearLayout.LayoutParams chipParams =
-                        new LinearLayout.LayoutParams(0,
-                                ViewGroup.LayoutParams.WRAP_CONTENT,
-                                1f);
-                if (c > 0) chipParams.leftMargin = Ui.dp(this, 8);
-                row.addView(chip, chipParams);
-            }
-            block.addView(row, rowParams);
-        }
-        return block;
-    }
 
-    private View diagnosticsCard() {
-        LinearLayout card = card();
-        LinearLayout row = row();
-        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
-        TextView name = Ui.title(this, "诊断");
-        name.setTextSize(15);
-        row.addView(name, weight());
-        TextView state = Ui.sub(this,
-                diagExpanded ? "收起" : "通道/唤醒/权限/码率");
-        state.setTextSize(12);
-        row.addView(state);
-        card.addView(row);
-        card.setClickable(true);
-        card.setOnClickListener(v -> {
-            press(v);
-            diagExpanded = !diagExpanded;
-            rebuild();
-        });
-        if (diagExpanded) {
-            String text;
-            try {
-                text = Controlled.diagnosticsText(this);
-            } catch (Throwable e) {
-                text = "诊断读取失败";
-            }
-            final String diagText = text;
-            TextView body = Ui.sub(this, diagText);
-            body.setTextSize(12);
-            body.setLineSpacing(0, 1.25f);
-            body.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 8));
-            card.addView(body);
-            TextView copy = button("复制诊断", false);
-            copy.setOnClickListener(v -> {
-                press(v);
-                try {
-                    android.content.ClipboardManager clipboard =
-                            (android.content.ClipboardManager)
-                                    getSystemService(
-                                            CLIPBOARD_SERVICE);
-                    clipboard.setPrimaryClip(
-                            android.content.ClipData
-                                    .newPlainText("YANG 诊断", diagText));
-                } catch (Throwable ignored) {
-                }
-            });
-            card.addView(copy, wrap());
-        }
-        return card;
-    }
 
     private void press(View view) {
         view.animate().scaleX(0.92f).scaleY(0.92f)
@@ -925,34 +506,6 @@ public class MainActivity extends Activity {
                 bytes / 1073741824.0);
     }
 
-    private View overlayCard() {
-        LinearLayout card = card();
-        boolean on = false;
-        try {
-            on = Controlled.overlayEnabled(this);
-        } catch (Throwable ignored) {
-        }
-        LinearLayout row = row();
-        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
-        TextView name = Ui.title(this, "被控悬浮窗");
-        name.setTextSize(15);
-        row.addView(name, weight());
-        TextView state = Ui.sub(this, on ? "已开启" : "已关闭");
-        state.setTextSize(13);
-        if (on) state.setTextColor(Ui.accent(this));
-        row.addView(state);
-        card.addView(row);
-        card.setClickable(true);
-        final boolean next = !on;
-        card.setOnClickListener(v -> {
-            try {
-                Controlled.setOverlayEnabled(this, next);
-            } catch (Throwable ignored) {
-            }
-            rebuild();
-        });
-        return card;
-    }
 
     private long lastRx, lastTx, lastTrafficAt;
     private boolean networkOnline() {
@@ -983,63 +536,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Read-only 推送模式 / 备份 status, 30s cache. No server
-     *  cpu/memory/disk line on this page anymore. */
-    private void fetchStatus() {
-        long now = System.currentTimeMillis();
-        if (now - statusFetchedAt < 30000) return;
-        statusFetchedAt = now;
-        new Thread(() -> {
-            try {
-                java.net.HttpURLConnection conn =
-                        (java.net.HttpURLConnection) new java.net.URL(
-                                "https://113.44.75.227/api/capsule")
-                                .openConnection();
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(5000);
-                if (conn.getResponseCode() == 200) {
-                    StringBuilder body = new StringBuilder();
-                    try (java.io.InputStream in =
-                            conn.getInputStream()) {
-                        byte[] buf = new byte[8192];
-                        int n;
-                        while ((n = in.read(buf)) > 0
-                                && body.length() < 262144) {
-                            body.append(new String(buf, 0, n,
-                                    java.nio.charset
-                                            .StandardCharsets.UTF_8));
-                        }
-                    }
-                    org.json.JSONObject capsule =
-                            new org.json.JSONObject(body.toString());
-                    // Push mode, when the capsule carries it.
-                    Controlled.noteServerPushMode(this,
-                            capsule.optString("notifications_mode",
-                                    capsule.optString("push_mode", "")),
-                            capsule.has("ios_online")
-                                    ? capsule.optBoolean("ios_online")
-                                    : null);
-                }
-            } catch (Throwable ignored) {
-            }
-            try {
-                Controlled.fetchServerPushMode(this);
-            } catch (Throwable ignored) {
-            }
-            Controlled.BackupStatus fetchedBackup = backup;
-            try {
-                fetchedBackup = Controlled.fetchBackupStatus(this);
-            } catch (Throwable ignored) {
-            }
-            final Controlled.BackupStatus resultBackup =
-                    fetchedBackup;
-            handler.post(() -> {
-                boolean changed = resultBackup != backup;
-                backup = resultBackup;
-                if (changed) rebuild();
-            });
-        }).start();
-    }
 
     private View statusRow(String label, boolean on, String value) {
         LinearLayout row = row();
@@ -1112,6 +608,32 @@ public class MainActivity extends Activity {
         LinearLayout card = card();
         card.addView(cardTitle("ADB", adbHeadline()));
         boolean notificationGranted = permissions[10];
+        if (!adb.paired && !listener) {
+            // The one manual entry: notification access.
+            // Opening the app jumps here automatically (once
+            // per cold start); this button is the way back.
+            TextView hint = Ui.sub(this,
+                    "先开启通知使用权，然后回来配对；其余权限配对后自动全部授予");
+            hint.setTextSize(12);
+            hint.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 2));
+            card.addView(hint);
+            LinearLayout buttons = new LinearLayout(this);
+            buttons.setOrientation(LinearLayout.HORIZONTAL);
+            TextView open = button("打开通知设置", true);
+            open.setOnClickListener(v -> {
+                try {
+                    Controlled.openPermission(this,
+                            Controlled.PERM_LISTENER);
+                } catch (Throwable ignored) {
+                }
+            });
+            buttons.addView(open, buttonParams(false));
+            LinearLayout.LayoutParams params = wrap();
+            params.topMargin = Ui.dp(this, 10);
+            card.addView(buttons, params);
+            if (!notificationGranted) card.addView(inlinePairing());
+            return card;
+        }
         if (!adb.paired && !notificationGranted) {
             // Notification permission is a hard prerequisite:
             // without it the pairing code cannot surface in
@@ -1166,7 +688,8 @@ public class MainActivity extends Activity {
                 refresh();
             });
             buttons.addView(pair, buttonParams(false));
-        } else if (!adb.connected) {
+        } else {
+            // 已配对: only 重新连接, nothing else.
             TextView reconnect = button(
                     adb.connecting ? "连接中…" : "重新连接", true);
             reconnect.setClickable(!adb.connecting);
@@ -1178,31 +701,6 @@ public class MainActivity extends Activity {
                 refresh();
             });
             buttons.addView(reconnect, buttonParams(false));
-            TextView repair = button("重新配对", false);
-            repair.setOnClickListener(v -> {
-                try {
-                    Controlled.startAdbPairing(this);
-                } catch (Throwable ignored) {
-                }
-                refresh();
-            });
-            buttons.addView(repair, buttonParams(true));
-        }
-        if (adb.paired) {
-            TextView grant = button(granting
-                    ? "正在一键授权…" : "一键授权全部权限", false);
-            grant.setClickable(!granting);
-            grant.setOnClickListener(v -> {
-                press(v);
-                try {
-                    Controlled.autoGrantPermissions(
-                            this, this::refresh);
-                } catch (Throwable ignored) {
-                }
-                refresh();
-            });
-            buttons.addView(grant, buttonParams(
-                    buttons.getChildCount() > 0));
         }
         if (buttons.getChildCount() > 0) {
             LinearLayout.LayoutParams params = wrap();
@@ -1216,12 +714,6 @@ public class MainActivity extends Activity {
             steps.setTextSize(11);
             steps.setPadding(Ui.dp(this, 2), Ui.dp(this, 8), 0, 0);
             card.addView(steps);
-        }
-        if (!grantSummary.isEmpty()) {
-            TextView summary = Ui.sub(this, grantSummary);
-            summary.setTextSize(11);
-            summary.setPadding(Ui.dp(this, 2), Ui.dp(this, 6), 0, 0);
-            card.addView(summary);
         }
         return card;
     }
@@ -1355,7 +847,7 @@ public class MainActivity extends Activity {
         // Disabled wins over a still-open shell socket: the
         // mode is off even if the connection has not dropped.
         if (adb.paired && !adb.enabled) return "已关闭";
-        if (adb.connected) return "已连接";
+        if (adb.connected) return "正常";
         if (!adb.wirelessDebuggingOn) return "无线调试未开";
         if (!adb.paired) return "未配对";
         return "已配对未连接";
@@ -1366,60 +858,6 @@ public class MainActivity extends Activity {
     // the three Honor manual rows at the bottom only show their
     // state here and jump to their system page when tapped.
 
-    /** Only what ADB cannot grant: Honor manual switches.
-     *  Everything ADB can grant is granted silently in the
-     *  background and never shown here. Card disappears once
-     *  every manual item has been visited. */
-    private View manualCard() {
-        String[] names = {"自启动", "后台弹出界面", "风控解除"};
-        int[] targets = {Controlled.PERM_AUTOSTART,
-                Controlled.PERM_BACKGROUND_POPUP,
-                Controlled.PERM_RISK_CONTROL};
-        boolean[] done = {permissions[11], permissions[12],
-                permissions[13]};
-        String[] hints = {"荣耀管家 · 自启动管理",
-                "荣耀管家 · 权限管理",
-                "系统管家 → 病毒查杀 → 已管控风险应用，打开四个开关"};
-        boolean anyLeft = false;
-        for (boolean d : done) if (!d) anyLeft = true;
-        if (!anyLeft) return null;
-        LinearLayout card = card();
-        card.addView(cardTitle("需手动开启", ""));
-        boolean first = true;
-        for (int i = 0; i < names.length; i++) {
-            if (done[i]) continue;
-            if (!first) card.addView(divider());
-            first = false;
-            LinearLayout row = row();
-            row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
-            row.addView(dot(false));
-            LinearLayout texts = new LinearLayout(this);
-            texts.setOrientation(LinearLayout.VERTICAL);
-            texts.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 8), 0);
-            TextView name = Ui.title(this, names[i]);
-            name.setTextSize(15);
-            texts.addView(name);
-            TextView hint = Ui.sub(this, hints[i]);
-            hint.setTextSize(11);
-            hint.setPadding(0, Ui.dp(this, 2), 0, 0);
-            texts.addView(hint);
-            row.addView(texts, weight());
-            TextView chevron = Ui.sub(this, "›");
-            chevron.setTextSize(16);
-            row.addView(chevron);
-            final int target = targets[i];
-            row.setClickable(true);
-            row.setOnClickListener(v -> {
-                try {
-                    Controlled.openPermission(this, target);
-                } catch (Throwable ignored) {
-                }
-                refresh();
-            });
-            card.addView(row);
-        }
-        return card;
-    }
 
     // --- building blocks ----------------------------------------------------
 
