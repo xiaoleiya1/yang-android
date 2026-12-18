@@ -1,6 +1,9 @@
 package com.yang.controller.controlled;
 
 import android.app.Notification;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
@@ -28,6 +31,57 @@ public class NotifyListener extends NotificationListenerService {
             new java.util.HashMap<>();
     private static final java.util.Map<String, Long> LAST_SENT_AT =
             new java.util.HashMap<>();
+    /** Original tap intents by forwarded id, so tapping the
+     *  Bark notice on the iPhone replays the real notification
+     *  tap here and lands in the app/chat (2026-12-18). */
+    private static final java.util.Map<String, PendingIntent>
+            TAP_INTENTS = new java.util.LinkedHashMap<>();
+    private static final java.util.Map<String, String>
+            TAP_PACKAGES = new java.util.HashMap<>();
+
+    static String registerTap(String key, String pkg,
+                              PendingIntent intent) {
+        if (intent == null) return null;
+        String nid = Integer.toHexString(
+                (key + "|" + System.currentTimeMillis()).hashCode());
+        synchronized (TAP_INTENTS) {
+            TAP_INTENTS.put(nid, intent);
+            TAP_PACKAGES.put(nid, pkg);
+            while (TAP_INTENTS.size() > 50) {
+                String first = TAP_INTENTS.keySet()
+                        .iterator().next();
+                TAP_INTENTS.remove(first);
+                TAP_PACKAGES.remove(first);
+            }
+        }
+        return nid;
+    }
+
+    static String tapNotification(Context context, String nid,
+                                  String pkg) throws Exception {
+        PendingIntent intent;
+        String storedPkg;
+        synchronized (TAP_INTENTS) {
+            intent = TAP_INTENTS.get(nid);
+            storedPkg = TAP_PACKAGES.get(nid);
+        }
+        if (intent != null) {
+            intent.send();
+            return "已模拟点通知";
+        }
+        String target = pkg == null || pkg.isEmpty()
+                ? storedPkg : pkg;
+        if (target != null && !target.isEmpty()) {
+            Intent launch = context.getPackageManager()
+                    .getLaunchIntentForPackage(target);
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(launch);
+                return "通知已过期，已打开软件";
+            }
+        }
+        throw new Exception("通知已过期");
+    }
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
@@ -155,9 +209,12 @@ public class NotifyListener extends NotificationListenerService {
         // background thread. This callback runs on the main thread, so
         // doing the HTTP upload inline would throw
         // NetworkOnMainThreadException and the avatar would never arrive.
+        String nid = registerTap(key, sbn.getPackageName(),
+                notification.contentIntent);
         Forwarder.send(rendered, body, sbn.getPackageName(),
                 avatarPng(notification),
-                ControlledStore.isLong(this, app + " " + title, body));
+                ControlledStore.isLong(this, app + " " + title, body),
+                nid);
     }
 
     /** MessagingStyle sender: CharSequence on older Android, a

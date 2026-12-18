@@ -69,6 +69,11 @@ final class Forwarder {
      *                    of a normal one; sent as {@code long:true}. */
     static void send(String title, String body, String pkg, byte[] avatarPng,
                      boolean isLong) {
+        send(title, body, pkg, avatarPng, isLong, null);
+    }
+
+    static void send(String title, String body, String pkg, byte[] avatarPng,
+                     boolean isLong, String nid) {
         Context context = appContext;
         try {
             EXECUTOR.execute(() -> {
@@ -95,6 +100,7 @@ final class Forwarder {
                 payload.put("source", "android");
                 payload.put("url", "yang://remote");
                 if (pkg != null) payload.put("pkg", pkg);
+                if (nid != null) payload.put("nid", nid);
                 if (avatar != null) payload.put("avatar", avatar);
                 if (isLong) payload.put("long", true);
             } catch (Exception ignored) {

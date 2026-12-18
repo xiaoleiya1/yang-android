@@ -222,6 +222,7 @@ final class AgentControl {
             case "unlock": return "解锁";
             case "text": return "输入文本";
             case "open_app": return "打开应用";
+            case "notification_tap": return "点通知跳转";
             case "install_app": return "安装应用";
             case "uninstall_app": return "卸载应用";
             case "batch": return "批量指令";
@@ -1157,6 +1158,11 @@ final class AgentControl {
                 outcome.text = openApp(context, target);
                 break;
             }
+            case "notification_tap":
+                outcome.text = NotifyListener.tapNotification(
+                        context, str(step, "nid"),
+                        str(step, "package"));
+                break;
             case "wait": {
                 if (!has(step, "ms") && !has(step, "duration")) {
                     throw new Fail("指令参数不完整：缺少等待时长");
