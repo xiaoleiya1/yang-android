@@ -645,7 +645,8 @@ public class MainActivity extends Activity {
             } catch (Throwable e) {
                 text = "诊断读取失败";
             }
-            TextView body = Ui.sub(this, text);
+            final String diagText = text;
+            TextView body = Ui.sub(this, diagText);
             body.setTextSize(12);
             body.setLineSpacing(0, 1.25f);
             body.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 8));
@@ -660,7 +661,7 @@ public class MainActivity extends Activity {
                                             CLIPBOARD_SERVICE);
                     clipboard.setPrimaryClip(
                             android.content.ClipData
-                                    .newPlainText("YANG 诊断", text));
+                                    .newPlainText("YANG 诊断", diagText));
                 } catch (Throwable ignored) {
                 }
             });
