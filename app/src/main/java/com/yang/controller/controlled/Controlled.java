@@ -1150,25 +1150,23 @@ public final class Controlled {
                                        String token) throws Exception {
         HttpURLConnection conn = (HttpURLConnection)
                 new URL(url).openConnection();
-        try {
-            conn.setRequestMethod("POST");
-            conn.setRequestProperty("Content-Type", "application/json");
-            if (token != null) {
-                conn.setRequestProperty("Authorization",
-                        "Bearer " + token);
-            }
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(10000);
-            conn.setDoOutput(true);
-            try (OutputStream out = conn.getOutputStream()) {
-                out.write(payload.toString()
-                        .getBytes(StandardCharsets.UTF_8));
-            }
-            InputStream in = conn.getResponseCode() < 400
-                    ? conn.getInputStream() : conn.getErrorStream();
-            return new JSONObject(in == null ? "{}" : readFully(in));
+        conn.setRequestMethod("POST");
+        conn.setRequestProperty("Content-Type", "application/json");
+        if (token != null) {
+            conn.setRequestProperty("Authorization",
+                    "Bearer " + token);
         }
-        // 5.2: keep-alive pool, see above.
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(10000);
+        conn.setDoOutput(true);
+        try (OutputStream out = conn.getOutputStream()) {
+            out.write(payload.toString()
+                    .getBytes(StandardCharsets.UTF_8));
+        }
+        InputStream in = conn.getResponseCode() < 400
+                ? conn.getInputStream() : conn.getErrorStream();
+        // 5.2: body fully read, no disconnect — keep-alive pool.
+        return new JSONObject(in == null ? "{}" : readFully(in));
     }
 
     private static String readFully(InputStream in) throws Exception {

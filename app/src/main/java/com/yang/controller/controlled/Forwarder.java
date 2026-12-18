@@ -377,20 +377,18 @@ final class Forwarder {
             throws Exception {
         HttpURLConnection conn = (HttpURLConnection)
                 new URL(endpoint).openConnection();
-        try {
-            conn.setRequestMethod("POST");
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("Authorization", "Bearer " + token);
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(8000);
-            conn.setDoOutput(true);
-            try (OutputStream out = conn.getOutputStream()) {
-                out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
-            }
-            int status = conn.getResponseCode();
-            drain(conn, status);
-            return status;
+        conn.setRequestMethod("POST");
+        conn.setRequestProperty("Content-Type", "application/json");
+        conn.setRequestProperty("Authorization", "Bearer " + token);
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(8000);
+        conn.setDoOutput(true);
+        try (OutputStream out = conn.getOutputStream()) {
+            out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
         }
+        int status = conn.getResponseCode();
+        drain(conn, status);
+        return status;
     }
 
     /** Read a small response body to EOF so the connection
