@@ -2,6 +2,7 @@ package com.yang.controller;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.Matrix;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RadialGradient;
@@ -28,12 +29,23 @@ public class OrbView extends View {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF arcRect = new RectF();
     private RadialGradient sphereGradient;
+    private RadialGradient haloGradient;
+    private SweepGradient ringGradient;
     private int gradientSize;
+    private int haloSize;
+    private int haloAccent;
+    private int ringSize;
+    private final Matrix shaderMatrix = new Matrix();
+    private final RectF ovalRect = new RectF();
     private boolean attached;
+    private boolean windowVisible = true;
 
     public OrbView(Context context) {
         super(context);
-        setLayerType(LAYER_TYPE_SOFTWARE, null);
+        // 5.2: no software layer — it forced a full CPU redraw
+        // of the orb bitmap every frame. Gradients/arcs are
+        // hardware-accelerated; cached shaders (below) keep
+        // per-frame work to a few draw calls at ~30fps.
     }
 
     public void setMode(int newMode) {
@@ -54,6 +66,24 @@ public class OrbView extends View {
     protected void onDetachedFromWindow() {
         attached = false;
         super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        windowVisible = visibility == VISIBLE;
+        if (windowVisible && attached) {
+            postInvalidateOnAnimation();
+        }
+    }
+
+    @Override
+    protected void onVisibilityChanged(View changedView,
+                                       int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (visibility == VISIBLE && attached && windowVisible) {
+            postInvalidateOnAnimation();
+        }
     }
 
     @Override
@@ -80,13 +110,25 @@ public class OrbView extends View {
                 : mode == MODE_SETUP ? Ui.YELLOW
                 : 0xFFE0655A;
 
-        // Soft halo.
+        // Soft halo (gradient cached per size/accent, drawn
+        // around the origin via translate).
         paint.setStyle(Paint.Style.FILL);
-        paint.setShader(new RadialGradient(cx, cy, base,
-                new int[]{Ui.withAlpha(accent, 0x38),
-                        Ui.withAlpha(accent, 0x00)},
-                new float[]{0.55f, 1f}, Shader.TileMode.CLAMP));
-        canvas.drawCircle(cx, cy, base, paint);
+        int basePx = Math.round(base);
+        if (haloGradient == null || haloSize != basePx
+                || haloAccent != accent) {
+            haloSize = basePx;
+            haloAccent = accent;
+            haloGradient = new RadialGradient(0, 0, base,
+                    new int[]{Ui.withAlpha(accent, 0x38),
+                            Ui.withAlpha(accent, 0x00)},
+                    new float[]{0.55f, 1f},
+                    Shader.TileMode.CLAMP);
+        }
+        paint.setShader(haloGradient);
+        canvas.save();
+        canvas.translate(cx, cy);
+        canvas.drawCircle(0, 0, base, paint);
+        canvas.restore();
         paint.setShader(null);
 
         // Rotating liquid rings (two arcs, opposite ways).
@@ -95,11 +137,19 @@ public class OrbView extends View {
         float ringR = base * 0.86f;
         arcRect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
         paint.setStrokeWidth(base * 0.055f);
-        paint.setShader(new SweepGradient(cx, cy,
-                new int[]{Ui.SKY, Ui.MINT, Ui.YELLOW, Ui.SKY},
-                null));
+        if (ringGradient == null || ringSize != basePx) {
+            ringSize = basePx;
+            ringGradient = new SweepGradient(cx, cy,
+                    new int[]{Ui.SKY, Ui.MINT, Ui.YELLOW,
+                            Ui.SKY}, null);
+        }
         float start = (float) ((t * 70 * speed) % 360);
-        canvas.drawArc(arcRect, start, 235, false, paint);
+        // Rotate the cached sweep instead of allocating a new
+        // gradient (and its native shader) every frame.
+        shaderMatrix.setRotate(start, cx, cy);
+        ringGradient.setLocalMatrix(shaderMatrix);
+        paint.setShader(ringGradient);
+        canvas.drawArc(arcRect, 0, 235, false, paint);
         paint.setShader(null);
         paint.setColor(Ui.withAlpha(accent, 0xB3));
         paint.setStrokeWidth(base * 0.04f);
@@ -115,12 +165,16 @@ public class OrbView extends View {
                 * sphereR * 0.12f;
         float driftY = (float) Math.cos(t * 0.55 * speed)
                 * sphereR * 0.10f;
-        if (sphereGradient == null
-                || gradientSize != Math.round(sphereR)) {
-            gradientSize = Math.round(sphereR);
+        // Bucket by base size, not the breathing radius:
+        // rounding sphereR changed almost every frame and
+        // rebuilt the gradient each time. The shader is in
+        // sphere-local space, so a fixed bucket is invisible.
+        if (sphereGradient == null || gradientSize != basePx) {
+            gradientSize = basePx;
+            float bucketR = base * 0.62f;
             sphereGradient = new RadialGradient(
-                    -sphereR * 0.35f, -sphereR * 0.4f,
-                    sphereR * 1.9f,
+                    -bucketR * 0.35f, -bucketR * 0.4f,
+                    bucketR * 1.9f,
                     new int[]{0xF2FFFFFF,
                             Ui.withAlpha(Ui.SKY_LIGHT, 0xD9),
                             Ui.withAlpha(Ui.MINT, 0xC7),
@@ -139,9 +193,9 @@ public class OrbView extends View {
         canvas.save();
         canvas.translate(-sphereR * 0.36f, -sphereR * 0.44f);
         canvas.rotate(-24);
-        canvas.drawOval(new RectF(-sphereR * 0.30f,
-                -sphereR * 0.13f, sphereR * 0.30f,
-                sphereR * 0.13f), paint);
+        ovalRect.set(-sphereR * 0.30f, -sphereR * 0.13f,
+                sphereR * 0.30f, sphereR * 0.13f);
+        canvas.drawOval(ovalRect, paint);
         canvas.restore();
         // Glass rim.
         paint.setStyle(Paint.Style.STROKE);
@@ -159,6 +213,11 @@ public class OrbView extends View {
         paint.setColor(Color.WHITE);
         canvas.drawCircle(cx, cy, base * 0.032f * pulse, paint);
 
-        if (attached) postInvalidateDelayed(33);
+        // ~30fps while actually on screen; hidden/occluded
+        // orb stops entirely (visibility callbacks restart).
+        if (attached && windowVisible
+                && getVisibility() == VISIBLE) {
+            postInvalidateDelayed(33);
+        }
     }
 }

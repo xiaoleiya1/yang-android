@@ -54,10 +54,25 @@ public class MainActivity extends Activity {
     /** In-place label updaters (elapsed times), rebuilt with the page. */
     private final List<Runnable> tickers = new ArrayList<>();
     private final Handler handler = new Handler(Looper.getMainLooper());
+    /** Ticks since the last full state collect (5.2: idle
+     *  pages collect every 2s instead of every 1s — collect()
+     *  is ~25 system-service/prefs reads on the main thread;
+     *  busy states below still collect every second, and the
+     *  per-second tickers (traffic/elapsed) always run). */
+    private int ticksSinceCollect;
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            refresh();
+            boolean busy = pairingInputFocused || pairWaiting
+                    || granting || control.active()
+                    || !adbMessage.isEmpty()
+                    || !pairMessage.isEmpty();
+            if (busy || ++ticksSinceCollect >= 2) {
+                ticksSinceCollect = 0;
+                refresh();
+            } else {
+                for (Runnable ticker : tickers) ticker.run();
+            }
             handler.postDelayed(this, 1000);
         }
     };
@@ -104,6 +119,7 @@ public class MainActivity extends Activity {
     private boolean screenOn = true;
     private boolean screenLocked;
     private String channel = "";
+    private String networkLine = "未连接";
     private String lanIp = "";
     private String lanClient = "";
 
@@ -111,10 +127,6 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         applyWindowTheme();
-        try {
-            Controlled.init(this);
-        } catch (Throwable ignored) {
-        }
         FrameLayout root = new FrameLayout(this);
         root.setBackground(Ui.background(this));
         content = new FrameLayout(this);
@@ -130,10 +142,24 @@ public class MainActivity extends Activity {
         content.setPadding(0, statusBar, 0, 0);
         setContentView(root);
         rebuild();
-        // Quiet update check: only the version row's status.
-        UpdateChecker.checkQuietly(this, hasUpdate -> {
-            if (!isFinishing() && !isDestroyed()) rebuild();
-        });
+        // 5.2 startup: first frame first. Raising the standby
+        // threads / rebind / app-list report / update check
+        // 250ms later is invisible to the user but keeps them
+        // off the cold-start critical path.
+        handler.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            try {
+                Controlled.init(this);
+            } catch (Throwable ignored) {
+            }
+            refresh();
+            // Quiet update check: only the version row.
+            UpdateChecker.checkQuietly(this, hasUpdate -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    rebuild();
+                }
+            });
+        }, 250);
     }
 
     @Override
@@ -205,6 +231,7 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
             push = new Controlled.PushStatus();
         }
+        networkLine = readNetworkLine();
         screenOn = state(() -> Controlled.screenOn(this));
         screenLocked = state(() -> Controlled.screenLocked(this));
         try { channel = Controlled.currentChannel(); }
@@ -280,6 +307,7 @@ public class MainActivity extends Activity {
                 .append('|').append(screenOn)
                 .append('|').append(screenLocked)
                 .append('|').append(channel)
+                .append('|').append(networkLine)
                 .append('|').append(lanIp)
                 .append('|').append(lanClient)
                 .append('|').append(diagExpanded)
@@ -446,7 +474,7 @@ public class MainActivity extends Activity {
                 connectionLine));
         card.addView(divider());
         card.addView(statusRow("网络", networkOnline(),
-                networkLine()));
+                networkLine));
         card.addView(divider());
         card.addView(trafficRow());
         card.addView(divider());
@@ -859,10 +887,12 @@ public class MainActivity extends Activity {
     }
 
     private boolean networkOnline() {
-        return !"未连接".equals(networkLine());
+        return !"未连接".equals(networkLine);
     }
 
-    private String networkLine() {
+    /** ConnectivityManager IPC; called once per collect()
+     *  (5.2) instead of 2-3x per page build. */
+    private String readNetworkLine() {
         try {
             ConnectivityManager manager = (ConnectivityManager)
                     getSystemService(Context.CONNECTIVITY_SERVICE);

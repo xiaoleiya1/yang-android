@@ -38,6 +38,27 @@ public class NotifyListener extends NotificationListenerService {
             TAP_INTENTS = new java.util.LinkedHashMap<>();
     private static final java.util.Map<String, String>
             TAP_PACKAGES = new java.util.HashMap<>();
+    /** App labels by package (5.2): PackageManager IPC +
+     *  label load on every notification, on the main thread. */
+    private static final java.util.Map<String, String> APP_NAMES =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** Post-filter work (app label, keyword render, avatar
+     *  PNG encode) off the main thread, in arrival order.
+     *  Bounded: on overflow the notification still forwards,
+     *  just without an avatar, inline. */
+    private static final java.util.concurrent.ThreadPoolExecutor
+            WORKER = new java.util.concurrent.ThreadPoolExecutor(
+                    1, 1, 0L,
+                    java.util.concurrent.TimeUnit.MILLISECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(64),
+                    runnable -> {
+                        Thread thread = new Thread(runnable,
+                                "yang-notify-worker");
+                        thread.setDaemon(true);
+                        return thread;
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor
+                            .AbortPolicy());
 
     static String registerTap(String key, String pkg,
                               PendingIntent intent) {
@@ -193,28 +214,67 @@ public class NotifyListener extends NotificationListenerService {
             LAST_SENT.put(key, fingerprint);
             LAST_SENT_AT.put(key, now);
         }
-        String app = appName(sbn.getPackageName());
-        // Keyword mode: only-forward / never-forward containing words.
-        // The app name is part of the haystack so a keyword like 微信
-        // matches every WeChat notification.
-        if (!ControlledStore.shouldForward(this, app + " " + title, body)) return;
-        String rendered = ControlledStore.template(this)
-                .replace("{软件}", app)
-                .replace("{标题}", title)
-                .replace("{内容}", body)
-                .replace("{app}", app)
-                .replace("{title}", title)
-                .replace("{body}", body);
-        // Only extract the avatar here; Forwarder uploads it on its
-        // background thread. This callback runs on the main thread, so
-        // doing the HTTP upload inline would throw
-        // NetworkOnMainThreadException and the avatar would never arrive.
-        String nid = registerTap(key, sbn.getPackageName(),
-                notification.contentIntent);
-        Forwarder.send(rendered, body, sbn.getPackageName(),
-                avatarPng(notification),
-                ControlledStore.isLong(this, app + " " + title, body),
-                nid);
+        // 5.2: everything below (PackageManager label, prefs
+        // keyword/template reads, 144x144 avatar PNG encode)
+        // used to run inline in this main-thread callback.
+        // The cheap filter + dedup above stays; the rest runs
+        // on the worker, preserving arrival order.
+        final String pkg = sbn.getPackageName();
+        final String finalTitle = title;
+        final String finalBody = body;
+        final Notification finalNotification = notification;
+        final String finalKey = key;
+        Runnable work = () -> {
+            String app = appName(pkg);
+            // Keyword mode: only-forward / never-forward
+            // containing words. The app name is part of the
+            // haystack so a keyword like 微信 matches every
+            // WeChat notification.
+            if (!ControlledStore.shouldForward(this,
+                    app + " " + finalTitle, finalBody)) {
+                return;
+            }
+            String rendered = ControlledStore.template(this)
+                    .replace("{软件}", app)
+                    .replace("{标题}", finalTitle)
+                    .replace("{内容}", finalBody)
+                    .replace("{app}", app)
+                    .replace("{title}", finalTitle)
+                    .replace("{body}", finalBody);
+            String nid = registerTap(finalKey, pkg,
+                    finalNotification.contentIntent);
+            Forwarder.send(rendered, finalBody, pkg,
+                    avatarPng(finalNotification),
+                    ControlledStore.isLong(this,
+                            app + " " + finalTitle, finalBody),
+                    nid);
+        };
+        try {
+            WORKER.execute(work);
+        } catch (java.util.concurrent
+                .RejectedExecutionException storm) {
+            // Worker saturated: forward without avatar rather
+            // than dropping or stalling the main thread on a
+            // PNG encode.
+            String app = appName(pkg);
+            if (ControlledStore.shouldForward(this,
+                    app + " " + finalTitle, finalBody)) {
+                String rendered = ControlledStore.template(this)
+                        .replace("{软件}", app)
+                        .replace("{标题}", finalTitle)
+                        .replace("{内容}", finalBody)
+                        .replace("{app}", app)
+                        .replace("{title}", finalTitle)
+                        .replace("{body}", finalBody);
+                String nid = registerTap(finalKey, pkg,
+                        finalNotification.contentIntent);
+                Forwarder.send(rendered, finalBody, pkg, null,
+                        ControlledStore.isLong(this,
+                                app + " " + finalTitle,
+                                finalBody),
+                        nid);
+            }
+        }
     }
 
     /** MessagingStyle sender: CharSequence on older Android, a
@@ -244,7 +304,8 @@ public class NotifyListener extends NotificationListenerService {
             Canvas canvas = new Canvas(bitmap);
             drawable.setBounds(0, 0, 144, 144);
             drawable.draw(canvas);
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            ByteArrayOutputStream out =
+                    new ByteArrayOutputStream(16 * 1024);
             bitmap.compress(Bitmap.CompressFormat.PNG, 90, out);
             return out.toByteArray();
         } catch (Exception e) {
@@ -255,10 +316,15 @@ public class NotifyListener extends NotificationListenerService {
     }
 
     private String appName(String pkg) {
+        String cached = APP_NAMES.get(pkg);
+        if (cached != null) return cached;
         try {
             PackageManager pm = getPackageManager();
             ApplicationInfo info = pm.getApplicationInfo(pkg, 0);
-            return pm.getApplicationLabel(info).toString();
+            String name = pm.getApplicationLabel(info).toString();
+            if (APP_NAMES.size() > 256) APP_NAMES.clear();
+            APP_NAMES.put(pkg, name);
+            return name;
         } catch (Exception e) {
             return pkg;
         }

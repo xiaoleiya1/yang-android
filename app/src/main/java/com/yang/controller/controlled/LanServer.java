@@ -424,9 +424,10 @@ final class LanServer {
             }
         } catch (Exception e) {
             return false;
-        } finally {
-            if (conn != null) conn.disconnect();
         }
+        // 5.2: body fully read; no disconnect() so the socket
+        // returns to the keep-alive pool (no TLS handshake
+        // on the next request).
     }
 
     private static String readCapped(InputStream in, int cap)

@@ -469,9 +469,10 @@ final class AgentControl {
                     ? "网络不可达，正在重试"
                     : "连接失败，正在重试";
             return null;
-        } finally {
-            if (conn != null) conn.disconnect();
         }
+        // 5.2: body fully read; no disconnect() so the socket
+        // returns to the keep-alive pool (no TLS handshake
+        // on the next request).
     }
 
     /** POSTs the result, retrying briefly on network failure.
@@ -497,6 +498,7 @@ final class AgentControl {
                             .getBytes(StandardCharsets.UTF_8));
                 }
                 int status = conn.getResponseCode();
+                Forwarder.drain(conn, status);
                 if (status == 200) return true;
                 if (status == 401) {
                     ControlledStore.clearTokenExpired(context);
@@ -505,9 +507,9 @@ final class AgentControl {
             } catch (Exception ignored) {
                 // Retry below; if all attempts fail the cached
                 // payload is re-posted on redelivery (see poll).
-            } finally {
-                if (conn != null) conn.disconnect();
             }
+            // 5.2: drained above; keep-alive pool, no
+            // disconnect (next command result reuses it).
             if (attempt < 2) {
                 try {
                     Thread.sleep(1000);
@@ -2394,6 +2396,8 @@ final class AgentControl {
         } catch (Exception e) {
             throw new Fail("安装包下载失败，请检查地址后重试");
         } finally {
+            // Download abort paths can leave an unread body;
+            // disconnect is right here (not a hot path).
             if (conn != null) conn.disconnect();
         }
     }
@@ -3400,7 +3404,8 @@ final class AgentControl {
                 scaled = Bitmap.createScaledBitmap(
                         bitmap, width, height, false);
             }
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            ByteArrayOutputStream out =
+                    new ByteArrayOutputStream(64 * 1024);
             boolean compressed = scaled.compress(
                     Bitmap.CompressFormat.JPEG, quality, out);
             if (!compressed) {

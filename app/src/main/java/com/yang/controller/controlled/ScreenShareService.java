@@ -90,6 +90,14 @@ public class ScreenShareService extends Service {
     private Bitmap frameBitmap;
     private Bitmap cropBitmap;
     private Canvas cropCanvas;
+    /** Reused encode buffer (capture thread only). */
+    private final ByteArrayOutputStream jpegOut =
+            new ByteArrayOutputStream(64 * 1024);
+    /** Sampled raw-frame hash of the last encoded frame and
+     *  when it was sent (5.2 static-screen skip). */
+    private long lastRawHash;
+    private long lastSentAt;
+    private long lastWakeHoldAt;
 
     /** A viewer attached (or re-attached after consent): force a
      *  fresh frame out even if the screen has not changed. */
@@ -312,7 +320,14 @@ public class ScreenShareService extends Service {
                     adaptiveIntervalMs - 10);
         }
         // Keep the display bright for the whole session.
-        Wake.hold(this, 600000);
+        // 5.2: re-hold at most once a minute (was every
+        // adapt step, ~2s: PowerManager IPC in the frame
+        // path); the hold itself lasts 10 minutes.
+        long nowMs = SystemClock.uptimeMillis();
+        if (nowMs - lastWakeHoldAt > 60000) {
+            lastWakeHoldAt = nowMs;
+            Wake.hold(this, 600000);
+        }
     }
 
     private void onImage(ImageReader reader) {
@@ -343,6 +358,18 @@ public class ScreenShareService extends Service {
             image = reader.acquireLatestImage();
             if (image == null) return;
             lastFrameAt = SystemClock.uptimeMillis();
+            // 5.2 static-screen skip: sampled hash of the raw
+            // pixels before the expensive JPEG encode. A
+            // static screen was fully re-encoded 10-20x/s and
+            // only then deduped by hash. Sampling can miss a
+            // tiny change, so force an encode at least 1x/s —
+            // worst case a small change lands 1s late, normal
+            // changes trip the sampler immediately.
+            long rawHash = sampledHash(image);
+            if (rawHash != 0 && rawHash == lastRawHash
+                    && lastFrameAt - lastSentAt < 1000) {
+                return;
+            }
             long encodeStart = SystemClock.uptimeMillis();
             byte[] jpeg = toJpeg(image);
             encodeMs = SystemClock.uptimeMillis() - encodeStart;
@@ -350,8 +377,10 @@ public class ScreenShareService extends Service {
             lastFrameBytes = jpeg.length;
             adapt(jpeg.length);
             int hash = Arrays.hashCode(jpeg);
+            lastRawHash = rawHash;
             if (hash == lastFrameHash) return; // identical frame
             lastFrameHash = hash;
+            lastSentAt = SystemClock.uptimeMillis();
             latestFrame = jpeg;
             framesSent++;
             if (ShareLink.hasViewer()) ShareLink.sendBinary(jpeg);
@@ -398,14 +427,37 @@ public class ScreenShareService extends Service {
             cropCanvas.drawBitmap(frameBitmap, 0, 0, null);
             cropped = cropBitmap;
         }
-        // Presized: the default 32-byte stream recopies the JPEG
-        // several times as it grows.
-        ByteArrayOutputStream out = new ByteArrayOutputStream(48 * 1024);
-        if (!cropped.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
-                || out.size() == 0) {
+        // Reused presized stream (5.2): a fresh 48KB buffer
+        // per frame churned the GC in the latency path.
+        jpegOut.reset();
+        if (!cropped.compress(Bitmap.CompressFormat.JPEG,
+                jpegQuality, jpegOut) || jpegOut.size() == 0) {
             return null;
         }
-        return out.toByteArray();
+        return jpegOut.toByteArray();
+    }
+
+    /** Cheap sampled hash over the raw RGBA plane: ~4-8k
+     *  absolute reads vs a full JPEG encode. 0 = could not
+     *  sample (caller encodes unconditionally). */
+    private long sampledHash(Image image) {
+        try {
+            Image.Plane[] planes = image.getPlanes();
+            if (planes == null || planes.length == 0) return 0;
+            ByteBuffer buffer = planes[0].getBuffer();
+            if (buffer == null) return 0;
+            int capacity = buffer.capacity();
+            if (capacity <= 0) return 0;
+            long hash = 1469598103934665603L ^ capacity;
+            int stride = Math.max(64, capacity / 4096) | 1;
+            for (int i = 0; i < capacity; i += stride) {
+                hash ^= buffer.get(i) & 0xffL;
+                hash *= 1099511628211L;
+            }
+            return hash == 0 ? 1 : hash;
+        } catch (Throwable ignored) {
+            return 0;
+        }
     }
 
     // ------------------------------------------------------------ lifecycle
@@ -486,6 +538,8 @@ public class ScreenShareService extends Service {
      *  sees a clean state. */
     private void releaseCapture() {
         latestFrame = null;
+        lastRawHash = 0;
+        lastSentAt = 0;
         trailingScheduled = false;
         trailingFrame = null;
         frameBitmap = null;

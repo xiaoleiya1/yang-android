@@ -189,9 +189,8 @@ final class RemoteConfig {
             return new JSONObject(readFully(conn.getInputStream()));
         } catch (Exception ignored) {
             return null;
-        } finally {
-            if (conn != null) conn.disconnect();
         }
+        // 5.2: keep-alive pool (body fully read).
     }
 
     /** Receipt the applied updated_at once per config version.
@@ -227,6 +226,7 @@ final class RemoteConfig {
                         .getBytes(StandardCharsets.UTF_8));
             }
             int status = conn.getResponseCode();
+            Forwarder.drain(conn, status);
             if (status == 200) {
                 ControlledStore.setConfigAckedUpdatedAt(
                         context, appliedUpdatedAt);
@@ -237,9 +237,8 @@ final class RemoteConfig {
             // yet): leave the ack unrecorded and retry next
             // poll; forwarding is unaffected either way.
         } catch (Exception ignored) {
-        } finally {
-            if (conn != null) conn.disconnect();
         }
+        // 5.2: keep-alive pool (body drained above).
     }
 
     private static String readFully(InputStream in) throws Exception {

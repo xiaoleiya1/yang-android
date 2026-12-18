@@ -247,12 +247,12 @@ final class Forwarder {
 
     private static void requeue(Context context, JSONArray backlog,
                                 int from) {
+        java.util.List<String> rest = new java.util.ArrayList<>();
         for (int i = from; i < backlog.length(); i++) {
             String raw = backlog.optString(i);
-            if (!raw.isEmpty()) {
-                ControlledStore.queuePending(context, raw);
-            }
+            if (!raw.isEmpty()) rest.add(raw);
         }
+        ControlledStore.queuePendingBatch(context, rest);
     }
 
     private static void scheduleFlush() {
@@ -276,6 +276,14 @@ final class Forwarder {
         }
     }
 
+    /** Avatar names already uploaded this process (5.2): the
+     *  same sender avatar rode a full base64 upload ahead of
+     *  every single push, serialising on the one forwarder
+     *  thread. Content-addressed name, so a hit is exact. */
+    private static final java.util.Set<String> UPLOADED_AVATARS =
+            java.util.Collections.synchronizedSet(
+                    new java.util.LinkedHashSet<>());
+
     /** Uploads the avatar PNG; returns its URL, or null on any failure. */
     private static String uploadAvatar(byte[] png, String token) {
         try {
@@ -286,12 +294,24 @@ final class Forwarder {
                 hex.append(String.format("%02x", digest[i]));
             }
             String name = hex.toString();
+            if (UPLOADED_AVATARS.contains(name)) {
+                return ICON_BASE + name + ".png";
+            }
             JSONObject payload = new JSONObject();
             payload.put("pkg", name);
             payload.put("png", android.util.Base64.encodeToString(
                     png, android.util.Base64.NO_WRAP));
-            return post(ICON_UPLOAD_ENDPOINT, payload, token) == 200
-                    ? ICON_BASE + name + ".png" : null;
+            if (post(ICON_UPLOAD_ENDPOINT, payload, token) != 200) {
+                return null;
+            }
+            synchronized (UPLOADED_AVATARS) {
+                UPLOADED_AVATARS.add(name);
+                while (UPLOADED_AVATARS.size() > 128) {
+                    UPLOADED_AVATARS.remove(
+                            UPLOADED_AVATARS.iterator().next());
+                }
+            }
+            return ICON_BASE + name + ".png";
         } catch (Exception e) {
             return null;
         }
@@ -346,9 +366,10 @@ final class Forwarder {
             return answer;
         } catch (Exception ignored) {
             return null;
-        } finally {
-            if (conn != null) conn.disconnect();
         }
+        // 5.2: no disconnect() — the body is fully read, so
+        // the socket returns to the keep-alive pool and the
+        // next push skips the TLS handshake.
     }
 
     /** POSTs JSON with the pairing token; returns the HTTP status code. */
@@ -366,9 +387,29 @@ final class Forwarder {
             try (OutputStream out = conn.getOutputStream()) {
                 out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
             }
-            return conn.getResponseCode();
-        } finally {
-            conn.disconnect();
+            int status = conn.getResponseCode();
+            drain(conn, status);
+            return status;
+        }
+    }
+
+    /** Read a small response body to EOF so the connection
+     *  can be reused from the keep-alive pool. */
+    static void drain(HttpURLConnection conn, int status) {
+        try {
+            java.io.InputStream in = status >= 400
+                    ? conn.getErrorStream()
+                    : conn.getInputStream();
+            if (in == null) return;
+            byte[] buf = new byte[2048];
+            int total = 0;
+            int n;
+            while (total < 65536
+                    && (n = in.read(buf)) > 0) {
+                total += n;
+            }
+            in.close();
+        } catch (Exception ignored) {
         }
     }
 }

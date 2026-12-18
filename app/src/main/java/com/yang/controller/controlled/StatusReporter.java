@@ -22,6 +22,14 @@ import java.nio.charset.StandardCharsets;
  *  iPhone home card + widget can show it and the server can
  *  push offline / WiFi-to-cellular / low-battery alerts. */
 final class StatusReporter {
+    private static final java.util.concurrent.ExecutorService
+            EXECUTOR = java.util.concurrent.Executors
+                    .newSingleThreadExecutor(runnable -> {
+                        Thread thread = new Thread(runnable,
+                                "yang-status");
+                        thread.setDaemon(true);
+                        return thread;
+                    });
     private static volatile long lastRx = -1;
     private static volatile long lastTx = -1;
     private static volatile long lastAt = 0;
@@ -29,7 +37,7 @@ final class StatusReporter {
     static void report(Context context) {
         if (context == null) return;
         Context app = context.getApplicationContext();
-        new Thread(() -> {
+        EXECUTOR.execute(() -> {
             try {
                 String token = ControlledStore.token(app);
                 if (token == null || token.isEmpty()) return;
@@ -49,11 +57,10 @@ final class StatusReporter {
                     out.write(body.toString()
                             .getBytes(StandardCharsets.UTF_8));
                 }
-                conn.getResponseCode();
-                conn.disconnect();
+                Forwarder.drain(conn, conn.getResponseCode());
             } catch (Throwable ignored) {
             }
-        }, "yang-status").start();
+        });
     }
 
     private static JSONObject collect(Context app) throws Exception {

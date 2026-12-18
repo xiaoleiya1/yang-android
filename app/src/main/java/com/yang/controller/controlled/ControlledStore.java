@@ -598,6 +598,7 @@ final class ControlledStore {
     private static final int PENDING_MAX = 20;
 
     static synchronized void queuePending(Context context, String payload) {
+        pendingCountCache = -1;
         try {
             // Stamp queue time inside the payload (stripped
             // before sending, see Forwarder) so expiry works
@@ -626,6 +627,56 @@ final class ControlledStore {
             next.put(stamped);
             prefs(context).edit()
                     .putString("pending_pushes", next.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Batch form of queuePending (5.2): requeueing a backlog
+     *  one by one re-parsed and rewrote the whole queue JSON
+     *  per entry. Same stamp/dedup/cap semantics, one prefs
+     *  read + one write for the whole batch. */
+    static synchronized void queuePendingBatch(
+            Context context, java.util.List<String> payloads) {
+        if (payloads == null || payloads.isEmpty()) return;
+        pendingCountCache = -1;
+        try {
+            long now = System.currentTimeMillis();
+            JSONArray pending = new JSONArray(
+                    prefs(context).getString("pending_pushes", "[]"));
+            JSONArray next = new JSONArray();
+            java.util.Set<String> fingerprints =
+                    new java.util.HashSet<>();
+            for (String payload : payloads) {
+                fingerprints.add(pendingFingerprint(
+                        stampPending(payload, now)));
+            }
+            for (int i = 0; i < pending.length(); i++) {
+                String raw = pending.optString(i);
+                if (raw.isEmpty() || pendingExpired(raw, now)
+                        || fingerprints.contains(
+                                pendingFingerprint(raw))) {
+                    continue;
+                }
+                next.put(stampPending(raw, now));
+            }
+            for (String payload : payloads) {
+                String stamped = stampPending(payload, now);
+                String fingerprint = pendingFingerprint(stamped);
+                // Drop an earlier same-news entry in this batch.
+                for (int i = next.length() - 1; i >= 0; i--) {
+                    if (fingerprint.equals(pendingFingerprint(
+                            next.optString(i)))) {
+                        next.remove(i);
+                    }
+                }
+                while (next.length() >= PENDING_MAX) {
+                    next.remove(0);
+                }
+                next.put(stamped);
+            }
+            prefs(context).edit()
+                    .putString("pending_pushes", next.toString())
+                    .apply();
         } catch (Exception ignored) {
         }
     }
@@ -667,7 +718,15 @@ final class ControlledStore {
 
     /** Offline pushes still waiting to go out (status page
      *  shows 待发送 N 条 instead of a misleading 同步中). */
+    /** Cached pending count, invalidated by every queue/take
+     *  below; the status page reads it every collect and the
+     *  uncached path re-parses the whole JSON queue. -1 =
+     *  dirty. Expiry-only shrinkage is picked up on the next
+     *  queue/take, at most one collect stale in between. */
+    private static int pendingCountCache = -1;
+
     static synchronized int pendingCount(Context context) {
+        if (pendingCountCache >= 0) return pendingCountCache;
         try {
             JSONArray pending = new JSONArray(prefs(context)
                     .getString("pending_pushes", "[]"));
@@ -678,6 +737,7 @@ final class ControlledStore {
                     count++;
                 }
             }
+            pendingCountCache = count;
             return count;
         } catch (Exception e) {
             return 0;
@@ -685,6 +745,7 @@ final class ControlledStore {
     }
 
     static synchronized JSONArray takePending(Context context) {
+        pendingCountCache = -1;
         JSONArray pending;
         try {
             pending = new JSONArray(

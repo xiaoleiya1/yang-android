@@ -376,9 +376,10 @@ public final class Controlled {
                 }
             }
         } catch (Throwable ignored) {
-        } finally {
-            if (conn != null) conn.disconnect();
         }
+        // 5.2: body fully read; no disconnect() so the socket
+        // returns to the keep-alive pool (no TLS handshake
+        // on the next request).
     }
 
     /** 备份 read-only snapshot: this phone's album backup on
@@ -457,9 +458,10 @@ public final class Controlled {
         } catch (Throwable ignored) {
             // Offline / older server: known stays false and the
             // status page says so instead of inventing numbers.
-        } finally {
-            if (conn != null) conn.disconnect();
         }
+        // 5.2: body fully read; no disconnect() so the socket
+        // returns to the keep-alive pool (no TLS handshake
+        // on the next request).
         return status;
     }
 
@@ -1165,9 +1167,8 @@ public final class Controlled {
             InputStream in = conn.getResponseCode() < 400
                     ? conn.getInputStream() : conn.getErrorStream();
             return new JSONObject(in == null ? "{}" : readFully(in));
-        } finally {
-            conn.disconnect();
         }
+        // 5.2: keep-alive pool, see above.
     }
 
     private static String readFully(InputStream in) throws Exception {
@@ -1186,9 +1187,21 @@ public final class Controlled {
 
     /** Report launcher apps so the controller can offer per-app
      *  forwarding switches. Runs on open and after pairing. */
+    private static volatile long lastReportAppsAt;
+
     private static void reportApps(Context context) {
         String token = ControlledStore.token(context);
         if (token.isEmpty()) return;
+        // 5.2: at most once per 6h per process — this queried
+        // every launcher app + loaded every label + POSTed on
+        // every single app open. The cloud per-app switches
+        // only need the list refreshed occasionally; icon
+        // sync stays cloud-triggered separately.
+        long now = System.currentTimeMillis();
+        if (now - lastReportAppsAt < 6 * 60 * 60 * 1000L) {
+            return;
+        }
+        lastReportAppsAt = now;
         Context app = context.getApplicationContext();
         new Thread(() -> {
             try {

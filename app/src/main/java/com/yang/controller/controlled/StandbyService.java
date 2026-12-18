@@ -64,10 +64,24 @@ public class StandbyService extends Service {
      *  healthTick); removed in onDestroy. */
     private final Handler healthHandler =
             new Handler(Looper.getMainLooper());
+    /** Health work runs here, not on the main thread (5.2):
+     *  the tick touches Settings/prefs/PackageManager-adjacent
+     *  checks every minute for the life of the process, and
+     *  every piece it raises is already thread-safe /
+     *  posts to main itself (OverlayStatus.ensure). */
+    private static final java.util.concurrent.ExecutorService
+            HEALTH_EXECUTOR = java.util.concurrent.Executors
+                    .newSingleThreadExecutor(runnable -> {
+                        Thread thread = new Thread(runnable,
+                                "yang-health");
+                        thread.setDaemon(true);
+                        return thread;
+                    });
     private final Runnable healthRunnable = new Runnable() {
         @Override
         public void run() {
-            healthTick(StandbyService.this);
+            HEALTH_EXECUTOR.execute(
+                    () -> healthTick(StandbyService.this));
             healthHandler.postDelayed(this, 60000);
         }
     };
@@ -365,7 +379,8 @@ public class StandbyService extends Service {
         public void onReceive(Context context, Intent intent) {
             Forwarder.appContext = context.getApplicationContext();
             ensure(context, true);
-            healthTick(context);
+            Context app = context.getApplicationContext();
+            HEALTH_EXECUTOR.execute(() -> healthTick(app));
             scheduleHealthAlarm(context);
         }
     }
@@ -379,7 +394,8 @@ public class StandbyService extends Service {
             // Full self-heal, not just thread revival: listener
             // rebind and ADB reconnect ride the watchdog too,
             // so a phone nobody opens still recovers.
-            healthTick(this);
+            Context app = getApplicationContext();
+            HEALTH_EXECUTOR.execute(() -> healthTick(app));
             jobFinished(params, false);
             return false;
         }

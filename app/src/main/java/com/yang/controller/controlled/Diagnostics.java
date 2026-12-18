@@ -195,8 +195,23 @@ final class Diagnostics {
         }
     }
 
-    /** LAN IPv4 (Wi-Fi first), "" when not on a LAN. */
+    private static volatile String cachedLanIp = "";
+    private static volatile long cachedLanIpAt;
+
+    /** LAN IPv4 (Wi-Fi first), "" when not on a LAN.
+     *  5.2: 2s cache — the status page asked every second and
+     *  the fallback enumerates every network interface; a
+     *  Wi-Fi drop still shows within one collect cycle. */
     static String lanIp(Context app) {
+        long now = System.currentTimeMillis();
+        if (now - cachedLanIpAt < 2000) return cachedLanIp;
+        String ip = lanIpUncached(app);
+        cachedLanIp = ip;
+        cachedLanIpAt = now;
+        return ip;
+    }
+
+    private static String lanIpUncached(Context app) {
         try {
             WifiManager wifi = (WifiManager) app
                     .getApplicationContext()

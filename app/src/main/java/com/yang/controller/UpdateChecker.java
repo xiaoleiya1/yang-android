@@ -91,14 +91,21 @@ public final class UpdateChecker {
 
     private UpdateChecker() {}
 
+    private static volatile String cachedVersionName;
+
     public static String versionName(Context ctx) {
+        String cached = cachedVersionName;
+        if (cached != null) return cached;
         try {
             PackageInfo info = ctx.getPackageManager()
                     .getPackageInfo(ctx.getPackageName(), 0);
-            return info.versionName == null ? "0" : info.versionName;
+            cached = info.versionName == null
+                    ? "0" : info.versionName;
         } catch (Exception e) {
-            return "0";
+            cached = "0";
         }
+        cachedVersionName = cached;
+        return cached;
     }
 
     /** True when the last check found a newer version. */

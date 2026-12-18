@@ -64,11 +64,17 @@ final class OverlayStatus {
     private static final Runnable TICK = new Runnable() {
         @Override
         public void run() {
+            boolean active = false;
             try {
-                refresh();
+                active = refresh();
             } catch (Throwable ignored) {
             }
-            MAIN.postDelayed(this, 1000);
+            // 5.2: 1s only while the pill is up (elapsed
+            // timer); idle standby polls every 2.5s — this
+            // loop runs for the life of the process on the
+            // main thread. Worst case the pill appears 2.5s
+            // into a control session.
+            MAIN.postDelayed(this, active ? 1000 : 2500);
         }
     };
 
@@ -122,12 +128,20 @@ final class OverlayStatus {
         }
     }
 
-    private static void refresh() {
-        if (app == null) return;
+    /** @return true while the pill is (or should be) up. */
+    private static boolean refresh() {
+        if (app == null) return false;
         Controlled.ControlStatus status = Controlled.controlStatus();
-        if (!status.active() || !granted(app) || !enabled(app)) {
+        // Cheap volatile check first: granted()/enabled()
+        // (Settings + prefs) only run while someone is
+        // actually controlling.
+        if (!status.active()) {
             hide();
-            return;
+            return false;
+        }
+        if (!granted(app) || !enabled(app)) {
+            hide();
+            return true;
         }
         List<String> sources = new ArrayList<>();
         long since = 0;
@@ -161,6 +175,7 @@ final class OverlayStatus {
                 + " · " + AdbInput.currentChannel()
                 + (since > 0 ? " · " + elapsed(since) : "");
         show(title, "");
+        return true;
     }
 
     private static long earliest(long current, long candidate) {
