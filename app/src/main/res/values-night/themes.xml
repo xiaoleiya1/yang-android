@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Deep sky-slate #0f2029, mint accent #5fe0b8. -->
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0f2029</item>
+        <item name="android:statusBarColor">#0f2029</item>
+        <item name="android:navigationBarColor">#0f2029</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorAccent">#5fe0b8</item>
+        <item name="android:colorControlActivated">#5fe0b8</item>
+        <item name="android:textColorPrimary">#eef7f2</item>
+        <item name="android:textColorSecondary">#a8c4bc</item>
+    </style>
+</resources>

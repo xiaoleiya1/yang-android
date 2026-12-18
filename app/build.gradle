@@ -1,0 +1,46 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'com.yang.controller'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.yang.controller'
+        minSdk 26
+        targetSdk 34
+        versionCode 201
+        versionName '2.1'
+    }
+    // Pinned signing: CI passes YANG_KEYSTORE_PATH (restored from
+    // the repo secret). Explicit config because relying on
+    // ~/.android/debug.keystore silently minted a fresh key on
+    // every CI build, breaking overlay updates on the phone.
+    signingConfigs {
+        pinned {
+            def ks = System.getenv('YANG_KEYSTORE_PATH')
+            if (ks) {
+                storeFile file(ks)
+                storePassword 'android'
+                keyAlias 'androiddebugkey'
+                keyPassword 'android'
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            if (System.getenv('YANG_KEYSTORE_PATH')) {
+                signingConfig signingConfigs.pinned
+            }
+        }
+        release { minifyEnabled false }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+
+dependencies {
+    // Controlled side ADB mode: wireless-debugging pairing
+    // (SPAKE2 + TLS) to this phone's own adbd. Conscrypt is the
+    // TLS provider the pairing handshake needs; the certificate
+    // is hand-encoded (controlled/AdbCert), no sun-security
+    // library (gone on Android 17, old crash).
+    implementation 'com.github.MuntashirAkon:libadb-android:3.1.1'
+    implementation 'org.conscrypt:conscrypt-android:2.5.3'
+}

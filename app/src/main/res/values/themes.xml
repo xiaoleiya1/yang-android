@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Download-page palette: light #eef7f2 base, white cards,
+         dark #22303a text, mint accent #4fd0a5 for system controls. -->
+    <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#eef7f2</item>
+        <item name="android:statusBarColor">#eef7f2</item>
+        <item name="android:navigationBarColor">#eef7f2</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">#4fd0a5</item>
+        <item name="android:colorControlActivated">#4fd0a5</item>
+        <item name="android:textColorPrimary">#22303a</item>
+        <item name="android:textColorSecondary">#5b7183</item>
+    </style>
+</resources>

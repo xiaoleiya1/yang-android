@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Notification small icon: white Y silhouette (alpha-only, as
+     Android requires). Same block-Y geometry as generate-logo.py
+     Y_PTS in its 1024 design space, mapped directly to 24:
+       (218,196) (384,196) (512,388) (640,196) (806,196)
+       (596,508) (596,828) (428,828) (428,508) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#ffffff"
+        android:pathData="M5.11,4.59 L9,4.59 L12,9.09 L15,4.59 L18.89,4.59 L13.97,11.91 L13.97,19.41 L10.03,19.41 L10.03,11.91 Z" />
+</vector>

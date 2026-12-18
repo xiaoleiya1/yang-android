@@ -1,0 +1,168 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!-- Controlled side: notification/call/SMS forwarding,
+         screen share, ADB mode. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.RECEIVE_SMS" />
+    <!-- Owner-authorized full permission set for this backup
+         phone. Only ADB is set up by hand; every other
+         permission is granted silently through the paired ADB
+         shell (pm grant/appops/settings), no popup anywhere,
+         results read back on the settings page. -->
+    <!-- 被控悬浮窗 (owner asked for it back 2026-12-15):
+         small draggable pill while someone controls/watches,
+         granted via ADB appops SYSTEM_ALERT_WINDOW. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 修改系统设置 (special access, appop-grantable). -->
+    <uses-permission android:name="android.permission.WRITE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+    <!-- Wake the screen before executing an agent command and
+         hold it bright for the duration. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Screen sharing: mediaProjection foreground service. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- Standby foreground service: keeps the relay/LAN standby
+         link resident in the background (specialUse: no dataSync
+         time cap, sideloaded app so no Play declaration). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Boot / update recovery of the standby service, and the
+         persisted watchdog job. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Web/native-initiated sharing: wake the consent dialog. -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- LAN direct connect NSD/mDNS (_yang._tcp) and ADB pairing /
+         connect discovery (_adb-tls-pairing._tcp /
+         _adb-tls-connect._tcp). The multicast lock keeps some
+         OEM builds from dropping mDNS. -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+    <!-- allowBackup=false: the pairing token lives in
+         SharedPreferences and must not leave the device through
+         backup/device transfer. -->
+    <application
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@style/AppTheme"
+        android:usesCleartextTraffic="false"
+        android:allowBackup="false">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service android:name=".controlled.NotifyListener"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+        <!-- Agent operation （无障碍）: node tree + tap/scroll by
+             text + gesture tap/swipe + global keys + node text
+             input + accessibility screenshot for the agent
+             channel, so commands run in milliseconds without
+             per-command ADB shell calls. Required for fluent
+             control; off means the slow ADB/dump fallback.
+             The only overlay is the 被控悬浮窗 status pill. -->
+        <service android:name=".controlled.AgentAccessibilityService"
+            android:exported="true"
+            android:label="@string/accessibility_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+        <!-- Invisible trampoline: shows the system capture consent
+             when a viewer asks to share. -->
+        <!-- Own task (taskAffinity=""): a background share ask must
+             not drag the whole YANG task to the front; the consent
+             (auto-approved under ADB) runs and finishes alone.
+             Exported because the ADB shell (`am start`, uid 2000)
+             cannot launch a non-exported activity — that route is
+             the background-start fallback. Safe to export: the
+             activity finishes at once unless a viewer is actually
+             waiting on consent (ShareConsentActivity guard), and
+             the system consent itself still decides. -->
+        <activity android:name=".controlled.ShareConsentActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleTop" />
+        <service android:name=".controlled.ScreenShareService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+        <!-- Always-on standby anchor (relay + LAN + forwarding). -->
+        <service android:name=".controlled.StandbyService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="standby link for notification forwarding and remote control" />
+        </service>
+        <receiver android:name=".controlled.StandbyService$RestartReceiver"
+            android:exported="false" />
+        <service android:name=".controlled.StandbyService$WatchdogJob"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <!-- Re-raise standby after reboot / app update. Honor also
+             gates this behind its autostart permission (guided in
+             the permission sheet). -->
+        <receiver android:name=".controlled.Receivers$BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
+        <!-- Notification-bar ADB pairing: RemoteInput code submit,
+             direct reauthorize, and disable actions. Explicit
+             intents only, never exported. -->
+        <receiver android:name=".controlled.AdbPairing$Receiver"
+            android:exported="false" />
+        <receiver android:name=".controlled.Receivers$CallReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.PHONE_STATE" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".controlled.Receivers$SmsReceiver"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

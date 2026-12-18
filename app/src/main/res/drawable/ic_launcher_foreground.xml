@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- YANG glass-Y adaptive foreground. Geometry is generate-logo.py
+     Y_PTS in its 1024 design space, scaled by the foreground factor
+     0.78 about (512,500) and mapped to this 108 viewport:
+       (218,196) (384,196) (512,388) (640,196) (806,196)
+       (596,508) (596,828) (428,828) (428,508)
+     Gradient blue #5db4f2 -> mint #5fe0b8 -> yellow #f5cf5e,
+     diagonal like the brand logo, with glass streak + rim light. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M29.81,27.73 L43.47,27.73 L54,43.52 L64.53,27.73 L78.19,27.73 L60.91,53.39 L60.91,79.72 L47.09,79.72 L47.09,53.39 Z"
+        android:strokeColor="#d912332e"
+        android:strokeWidth="0.9"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="29.81"
+                android:startY="27.73"
+                android:endX="78.19"
+                android:endY="79.72">
+                <item android:offset="0" android:color="#5db4f2" />
+                <item android:offset="0.5" android:color="#5fe0b8" />
+                <item android:offset="1" android:color="#f5cf5e" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Diagonal glass specular streak, clipped to the Y. -->
+    <group>
+        <clip-path
+            android:pathData="M29.81,27.73 L43.47,27.73 L54,43.52 L64.53,27.73 L78.19,27.73 L60.91,53.39 L60.91,79.72 L47.09,79.72 L47.09,53.39 Z" />
+        <path
+            android:pathData="M36,20 L52,20 L40,88 L24,88 Z"
+            android:fillColor="#38ffffff" />
+        <path
+            android:pathData="M29.81,27.73 L43.47,27.73 M64.53,27.73 L78.19,27.73"
+            android:strokeColor="#b3ffffff"
+            android:strokeWidth="0.8"
+            android:fillColor="#00000000" />
+    </group>
+</vector>

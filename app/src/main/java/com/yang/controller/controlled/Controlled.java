@@ -1,0 +1,1196 @@
+package com.yang.controller.controlled;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Facade for the controlled side (the whole app now):
+ * notification/call/SMS forwarding, icon sync, screen share +
+ * ADB mode/control, LAN direct and pairing by request. The
+ * app has exactly two surfaces — the settings page and the
+ * 被控悬浮窗 (OverlayStatus) — and no popup UI anywhere: the
+ * owner pairs ADB once and every other permission is granted
+ * silently through it, results read back on the settings
+ * page. Ported from the standalone controlled shell
+ * (com.yang.notify); everything lives
+ * in this subpackage and keeps its pairing token in the "yang"
+ * preferences. Controlling happens from the iPhone; this app
+ * only shows status （在线/配对/通知同步/ADB, who is controlling
+ * it right now), permissions and ADB mode. Notification
+ * templates and other settings live in the web backend, never
+ * here, and forwarded notifications are not listed on-phone.
+ *
+ * UI entry points take the host Activity; status queries take any
+ * Context. Nothing here throws into the shell.
+ */
+public final class Controlled {
+
+    private static final Handler MAIN =
+            new Handler(Looper.getMainLooper());
+    private static final AtomicBoolean SYNCING_ICONS =
+            new AtomicBoolean(false);
+    private static final AtomicBoolean PAIR_POLLING =
+            new AtomicBoolean(false);
+
+    /** Inline pairing state for the settings page (no dialog):
+     *  "" idle, else the line shown next to 请求配对. */
+    static volatile String pairMessage = "";
+    /** Last ADB action result line for the ADB card. */
+    static volatile String adbMessage = "";
+
+    private Controlled() {}
+
+    // ------------------------------------------------------------ lifecycle
+
+    /**
+     * Start the controlled side from the shell: standby
+     * share link (+ LAN direct), remote-config poll, pending-push
+     * flush, silent app-list report. Idempotent; safe unpaired
+     * (each piece no-ops or waits until a token exists). The
+     * notification listener also raises these, so whichever the
+     * system keeps alive holds them.
+     */
+    public static void init(Activity activity) {
+        Context app = activity.getApplicationContext();
+        Forwarder.appContext = app;
+        // 1.8 dropped the on-phone notification list: clear the
+        // old local copy once (no-op after that).
+        ControlledStore.purgeLegacyRecords(app);
+        Forwarder.flushPending();
+        RemoteConfig.start(app);
+        ShareLink.start(app);
+        // App open is a foreground entry point: force the standby
+        // foreground service up now, skipping the throttle a
+        // refused background start left behind.
+        StandbyService.ensure(app, true);
+        // After a reinstall-over update the listener may need a
+        // rebind nudge (see rebindSystemServices).
+        rebindSystemServices(app);
+        // Icon sync is cloud-triggered now (icon_sync_requested_at
+        // in the remote config); opening the app no longer
+        // uploads icons by itself. The app list still reports
+        // so the cloud per-app switches have something to show.
+        reportApps(app);
+        // 被控悬浮窗 poll + silent permission self-heal: ADB
+        // paired means everything else grants itself, no
+        // popup, results on the page below.
+        OverlayStatus.ensure(app);
+        PermissionAutoGrant.ensureAsync(app);
+    }
+
+    // ------------------------------------------------------------ status
+
+    /** Controlled pairing done (own token, not the controller's). */
+    public static boolean paired(Context context) {
+        return !ControlledStore.token(context).isEmpty();
+    }
+
+    public static boolean listenerEnabled(Context context) {
+        String enabled = Settings.Secure.getString(
+                context.getContentResolver(),
+                "enabled_notification_listeners");
+        if (enabled == null) return false;
+        for (String flattened : enabled.split(":")) {
+            ComponentName component =
+                    ComponentName.unflattenFromString(flattened);
+            if (component != null && context.getPackageName()
+                    .equals(component.getPackageName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean phoneSmsGranted(Context context) {
+        return granted(context, Manifest.permission.READ_PHONE_STATE)
+                && granted(context, Manifest.permission.READ_CALL_LOG)
+                && granted(context, Manifest.permission.RECEIVE_SMS)
+                && granted(context, Manifest.permission.READ_SMS)
+                && granted(context, Manifest.permission.SEND_SMS)
+                && granted(context, Manifest.permission.CALL_PHONE);
+    }
+
+    public static boolean locationGranted(Context context) {
+        return granted(context,
+                Manifest.permission.ACCESS_FINE_LOCATION)
+                || granted(context,
+                        Manifest.permission.ACCESS_COARSE_LOCATION);
+    }
+
+    public static boolean cameraGranted(Context context) {
+        return granted(context, Manifest.permission.CAMERA);
+    }
+
+    public static boolean micGranted(Context context) {
+        return granted(context, Manifest.permission.RECORD_AUDIO);
+    }
+
+    /** 安装应用 (unknown-sources special access). */
+    public static boolean installGranted(Context context) {
+        try {
+            return context.getPackageManager()
+                    .canRequestPackageInstalls();
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** 修改系统设置 (WRITE_SETTINGS special access). */
+    public static boolean writeSettingsGranted(Context context) {
+        try {
+            return Settings.System.canWrite(context);
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    public static boolean backgroundPopupVisited(Context context) {
+        return ControlledStore.backgroundPopupVisited(context);
+    }
+
+    public static boolean riskControlVisited(Context context) {
+        return ControlledStore.riskControlVisited(context);
+    }
+
+    /** Re-run the silent auto-grant pass through the paired
+     *  ADB shell (see PermissionAutoGrant). No popup: the
+     *  permission rows read back the result; onDone refreshes
+     *  the page. Automatic passes also run on ADB pairing,
+     *  app open and standby health ticks. */
+    public static void autoGrantPermissions(Activity activity,
+                                            Runnable onDone) {
+        PermissionAutoGrant.run(activity, summary -> {
+            if (onDone != null) onDone.run();
+        });
+    }
+
+    /** A silent grant pass is running right now. */
+    public static boolean grantingPermissions() {
+        return PermissionAutoGrant.granting;
+    }
+
+    /** 无障碍 service actually bound right now (settings entry
+     *  present but unbound = agent falls back to slow ADB;
+     *  the permission row says 已开启未连接 for that). */
+    public static boolean accessibilityConnected() {
+        try {
+            return AgentAccessibilityService.isConnected();
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** Offline notification pushes still queued to send. */
+    public static int pendingPushCount(Context context) {
+        return ControlledStore.pendingCount(context);
+    }
+
+    /** Last auto-grant leftover/failure line ("" = all granted
+     *  or no pass yet), for the permission card. */
+    public static String grantSummary() {
+        return PermissionAutoGrant.lastSummary;
+    }
+
+    /** 悬浮窗 (SYSTEM_ALERT_WINDOW, ADB appops-granted). */
+    public static boolean overlayGranted(Context context) {
+        return OverlayStatus.granted(context);
+    }
+
+    public static boolean overlayEnabled(Context context) {
+        return OverlayStatus.enabled(context);
+    }
+
+    public static void setOverlayEnabled(Context context,
+                                         boolean on) {
+        OverlayStatus.setEnabled(context, on);
+    }
+
+    public static boolean batteryOk(Context context) {
+        PowerManager power = (PowerManager)
+                context.getSystemService(Context.POWER_SERVICE);
+        return power != null && power.isIgnoringBatteryOptimizations(
+                context.getPackageName());
+    }
+
+    public static boolean autostartVisited(Context context) {
+        return ControlledStore.autostartVisited(context);
+    }
+
+    /** 无障碍（智能体操作） enabled in system settings. The
+     *  agent channel executes through the live service
+     *  (gestures/keys/text/screenshot/node tree) and falls
+     *  back to ADB/uiautomator dump otherwise — required
+     *  for fluent control, so the status page guides hard. */
+    public static boolean accessibilityEnabled(Context context) {
+        try {
+            String enabled = Settings.Secure.getString(
+                    context.getContentResolver(),
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            if (enabled == null) return false;
+            String wanted = new ComponentName(context,
+                    AgentAccessibilityService.class)
+                    .flattenToString();
+            String wantedShort = new ComponentName(context,
+                    AgentAccessibilityService.class)
+                    .flattenToShortString();
+            for (String flattened : enabled.split(":")) {
+                if (flattened.equalsIgnoreCase(wanted)
+                        || flattened.equalsIgnoreCase(wantedShort)) {
+                    return true;
+                }
+            }
+            return AgentAccessibilityService.isConnected();
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** Cloud master switch for notification forwarding
+     *  (read-only here; edited in the web backend). False =
+     *  已暂停 on the status page, standby/control unaffected. */
+    public static boolean notifyEnabled(Context context) {
+        return ControlledStore.notifyEnabled(context);
+    }
+
+    /** 推送模式 read-only snapshot for the status page. The
+     *  mode is set on the server / iPhone only; this phone
+     *  displays the mirrored configured mode when the server
+     *  exposes it, else the effective channel of the most
+     *  recent dispatch (from the /api/push/send answer). */
+    public static final class PushStatus {
+        /** "auto"/"yang"/"bark", "" = server does not expose. */
+        public String configuredMode = "";
+        /** Per-source rule for this phone, "" = none. */
+        public String androidRule = "";
+        /** Last effective channel: "yang"/"bark"/"off"/"". */
+        public String lastChannel = "";
+        public long lastChannelAt;
+        /** 1 iPhone online, 0 offline, -1 unknown. */
+        public int iosOnline = -1;
+    }
+
+    public static PushStatus pushStatus(Context context) {
+        PushStatus status = new PushStatus();
+        try {
+            status.configuredMode =
+                    ControlledStore.pushModeConfigured(context);
+            status.androidRule =
+                    ControlledStore.pushRuleAndroid(context);
+            status.lastChannel =
+                    ControlledStore.pushChannelLast(context);
+            status.lastChannelAt =
+                    ControlledStore.pushChannelAt(context);
+            status.iosOnline =
+                    ControlledStore.iosOnlineLast(context);
+        } catch (Throwable ignored) {
+        }
+        return status;
+    }
+
+    /** Mirrors a configured push mode read from a server
+     *  config body (settings/capsule); read-only display. */
+    public static void noteServerPushMode(Context context,
+                                          String mode,
+                                          Boolean iosOnline) {
+        ControlledStore.notePushConfig(context, mode, iosOnline);
+    }
+
+    /** Reads the configured push mode from GET /api/settings
+     *  when the server exposes it to this token (older servers
+     *  return only the brand to non-iOS tokens; then nothing is
+     *  mirrored and the last-dispatch channel stands).
+     *  Synchronous; call off the main thread. Never throws. */
+    public static void fetchServerPushMode(Context context) {
+        String token = ControlledStore.token(context);
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(
+                    "https://113.44.75.227/api/settings")
+                    .openConnection();
+            if (!token.isEmpty()) {
+                conn.setRequestProperty("Authorization",
+                        "Bearer " + token);
+            }
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
+            if (conn.getResponseCode() != 200) return;
+            StringBuilder body = new StringBuilder();
+            try (InputStream in = conn.getInputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0
+                        && body.length() < 262144) {
+                    body.append(new String(buf, 0, n,
+                            StandardCharsets.UTF_8));
+                }
+            }
+            JSONObject settings = new JSONObject(body.toString());
+            String mode = settings.optString("notifications_mode",
+                    settings.optString("push_mode", ""));
+            Boolean iosOnline = settings.has("ios_online")
+                    ? settings.optBoolean("ios_online") : null;
+            ControlledStore.notePushConfig(context, mode, iosOnline);
+            JSONObject rules = settings.optJSONObject("push_rules");
+            JSONObject androidRule = rules == null ? null
+                    : rules.optJSONObject("android");
+            if (androidRule != null) {
+                String rule = androidRule.optBoolean("enabled", true)
+                        ? androidRule.optString("channel", "auto")
+                        : "off";
+                if (ControlledStore.validPushMode(rule)
+                        || "off".equals(rule)) {
+                    ControlledStore.prefs(context).edit()
+                            .putString("push_rule_android", rule)
+                            .apply();
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** 备份 read-only snapshot: this phone's album backup on
+     *  the server drive (GET /api/drive/backup/status, the
+     *  Android token may read its own device entry). */
+    public static final class BackupStatus {
+        /** A fetch finished (success or failure). */
+        public boolean fetched;
+        /** Server answered 200 with this device's entry. */
+        public boolean known;
+        public long count;
+        public long bytes;
+        /** Last backup write, epoch seconds (0 = never). */
+        public long updatedAt;
+        /** Server-side queue length, -1 = not reported. */
+        public long queue = -1;
+        /** Storage target label; server-reported when present,
+         *  else the drive's 相册备份/安卓 folder. */
+        public String target = "服务器网盘 · 相册备份/安卓";
+    }
+
+    /** Synchronous; call off the main thread. Never throws. */
+    public static BackupStatus fetchBackupStatus(Context context) {
+        BackupStatus status = new BackupStatus();
+        status.fetched = true;
+        String token = ControlledStore.token(context);
+        if (token.isEmpty()) return status;
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(
+                    "https://113.44.75.227/api/drive/backup/status")
+                    .openConnection();
+            conn.setRequestProperty("Authorization",
+                    "Bearer " + token);
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
+            if (conn.getResponseCode() != 200) return status;
+            StringBuilder body = new StringBuilder();
+            try (InputStream in = conn.getInputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0
+                        && body.length() < 262144) {
+                    body.append(new String(buf, 0, n,
+                            StandardCharsets.UTF_8));
+                }
+            }
+            JSONObject root = new JSONObject(body.toString());
+            JSONObject devices = root.optJSONObject("devices");
+            JSONObject android = devices == null ? null
+                    : devices.optJSONObject("android");
+            if (android == null) return status;
+            status.known = true;
+            status.count = Math.max(0, android.optLong("count", 0));
+            status.bytes = Math.max(0, android.optLong("bytes", 0));
+            status.updatedAt = Math.max(0,
+                    android.optLong("updated_at", 0));
+            // Optional fields, used when the server reports
+            // them; absent keeps the defaults above.
+            if (root.has("queue")) {
+                status.queue = Math.max(0, root.optLong("queue", 0));
+            } else if (android.has("queue")) {
+                status.queue =
+                        Math.max(0, android.optLong("queue", 0));
+            } else if (android.has("pending")) {
+                status.queue =
+                        Math.max(0, android.optLong("pending", 0));
+            }
+            String target = root.optString("storage_target",
+                    root.optString("target",
+                            android.optString("storage_target",
+                                    android.optString("target", ""))));
+            if (!target.trim().isEmpty()) {
+                status.target = target.trim();
+            }
+        } catch (Throwable ignored) {
+            // Offline / older server: known stays false and the
+            // status page says so instead of inventing numbers.
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return status;
+    }
+
+    /** Listener toggle on AND actually bound by the system.
+     *  Enabled-but-unbound forwards nothing, so the status
+     *  page treats it as its own fixable state. */
+    public static boolean listenerConnected(Context context) {
+        return listenerEnabled(context) && NotifyListener.connected;
+    }
+
+    /** Pairing existed but the server rejected the token
+     *  (401): the phone needs re-pairing, not first pairing. */
+    public static boolean tokenExpired(Context context) {
+        return ControlledStore.tokenExpired(context);
+    }
+
+    public static boolean accessibilityHintDismissed(
+            Context context) {
+        return ControlledStore
+                .accessibilityHintDismissed(context);
+    }
+
+    public static void dismissAccessibilityHint(Context context) {
+        ControlledStore.dismissAccessibilityHint(context);
+    }
+
+    /** Straight to developer options, where the wireless
+     *  debugging switch lives (no API can flip it for us). */
+    public static void openWirelessDebugging(Activity activity) {
+        safeStart(activity, new Intent(Settings
+                .ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+    }
+
+    private static volatile long lastRebindAt;
+
+    /** After a reinstall-over update / reboot, or when the
+     *  system dropped the binding, nudge it to rebind the
+     *  notification listener if it is still enabled but not
+     *  connected. Throttled: health ticks and disconnect
+     *  callbacks must not spam requestRebind. Accessibility
+     *  cannot be enabled or rebound from the app — when
+     *  enabled the system rebinds it by itself, and the
+     *  permission row shows the state either way. */
+    public static void rebindSystemServices(Context context) {
+        rebindSystemServices(context, false);
+    }
+
+    /** {@code force} for the user's own tap on the status
+     *  page: that one must never be swallowed by the throttle. */
+    public static void rebindSystemServices(Context context,
+                                            boolean force) {
+        try {
+            if (context == null || NotifyListener.connected
+                    || !listenerEnabled(context)) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            if (!force && now - lastRebindAt < 60000) return;
+            lastRebindAt = now;
+            android.service.notification
+                    .NotificationListenerService.requestRebind(
+                            new ComponentName(context,
+                                    NotifyListener.class));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** ADB shell connection up right now (auto-update gate). */
+    public static boolean adbConnected() {
+        return AdbMode.isConnected();
+    }
+
+    /** Warm the ADB shell connection in the background. */
+    public static void prepareAdbInput(Context context) {
+        AdbMode.prepareInput(context);
+    }
+
+    /** Silent-install an already-downloaded, already-verified
+     *  update APK through the connected ADB shell.
+     *  @return shell output, or null on failure. On success
+     *  this process is usually replaced mid-call and the shell
+     *  relaunches the app, so no return is also success. */
+    public static String silentInstallUpdate(Context context,
+                                             java.io.File apk) {
+        try {
+            return AdbMode.installApk(context, apk);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** Notifications can actually surface: POST_NOTIFICATIONS
+     *  held (always true before Android 13), the app-level
+     *  notification switch on, and the ADB-pairing channel not
+     *  blocked. The permission alone lied when Honor's 风控
+     *  通知 switch (or the user) turned notifications off at
+     *  app/channel level: the row said 已开启 while the
+     *  pairing notification never appeared. */
+    public static boolean notificationGranted(Context context) {
+        try {
+            if (Build.VERSION.SDK_INT >= 33 && !granted(context,
+                    Manifest.permission.POST_NOTIFICATIONS)) {
+                return false;
+            }
+            NotificationManager manager = (NotificationManager)
+                    context.getSystemService(
+                            Context.NOTIFICATION_SERVICE);
+            if (manager == null
+                    || !manager.areNotificationsEnabled()) {
+                return false;
+            }
+            NotificationChannel pairing =
+                    manager.getNotificationChannel("yang-adb-pair");
+            return pairing == null || pairing.getImportance()
+                    != NotificationManager.IMPORTANCE_NONE;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    public static boolean adbPaired(Context context) {
+        return AdbMode.isPaired(context);
+    }
+
+    public static boolean adbEnabled(Context context) {
+        return AdbMode.isEnabled(context);
+    }
+
+    private static boolean granted(Context context, String permission) {
+        return context.checkSelfPermission(permission)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    // ------------------------------------------------------------ status
+
+    /** Who is controlling / watching this phone right now, for
+     *  the 正在被控 card. Sources combine: relay owner viewers,
+     *  share-link guests, the LAN direct client and an agent
+     *  command executing. Times are millis, 0 = absent. */
+    public static final class ControlStatus {
+        public boolean relayOnline;
+        public int relayViewers;
+        public int relayOwners;
+        public int relayGuests;
+        public long relaySince;
+        public long relayOwnerSince;
+        public long relayGuestSince;
+        public boolean lanWatching;
+        public long lanSince;
+        /** Chinese agent command name while one executes, else "". */
+        public String agentCommand = "";
+        public long agentSince;
+        public String agentLastCommand = "";
+        public long agentLastAt;
+        /** Agent WebSocket channel live (else HTTP long poll
+         *  alone carries commands). */
+        public boolean agentWsConnected;
+        /** WS healthy = connected + heartbeat inbound fresh;
+         *  a half-open socket reads connected but not healthy
+         *  (HTTP polling has taken over). */
+        public boolean agentWsHealthy;
+        /** Why the command channel is down/reconnecting
+         *  ("" = healthy), for an honest status line. */
+        public String agentChannelReason = "";
+
+        /** Any source active (else the card shows 待命）. */
+        public boolean active() {
+            return relayViewers > 0 || lanWatching
+                    || !agentCommand.isEmpty();
+        }
+
+        /** People watching: relay total (owners + guests) plus
+         *  the single LAN client. The agent is not a viewer. */
+        public int watcherCount() {
+            return relayViewers + (lanWatching ? 1 : 0);
+        }
+    }
+
+    public static ControlStatus controlStatus() {
+        ControlStatus status = new ControlStatus();
+        status.relayOnline = ShareLink.relayOnline;
+        status.relayViewers = ShareLink.relayViewers;
+        status.relayOwners = ShareLink.relayOwners;
+        status.relayGuests = ShareLink.relayGuests;
+        status.relaySince = ShareLink.relaySince;
+        status.relayOwnerSince = ShareLink.relayOwnerSince;
+        status.relayGuestSince = ShareLink.relayGuestSince;
+        status.lanWatching = LanServer.isWatching();
+        status.lanSince = LanServer.watchingSince();
+        String executing = AgentControl.executingType;
+        status.agentCommand = executing == null || executing.isEmpty()
+                ? "" : AgentControl.typeLabel(executing);
+        status.agentSince = AgentControl.executingSince;
+        String last = AgentControl.lastType;
+        status.agentLastCommand = last == null || last.isEmpty()
+                ? "" : AgentControl.typeLabel(last);
+        status.agentLastAt = AgentControl.lastExecutedAt;
+        status.agentWsConnected = AgentWsClient.connected;
+        status.agentWsHealthy = AgentWsClient.isHealthy();
+        // Prefer the WS reason; when WS has been down a while
+        // the poll reason is the fresher diagnosis. Either
+        // beats a bare 未连接.
+        status.agentChannelReason = status.agentWsHealthy ? ""
+                : !AgentControl.lastPollReason.isEmpty()
+                        && !status.agentWsConnected
+                        ? AgentControl.lastPollReason
+                        : AgentWsClient.lastDisconnectReason;
+        return status;
+    }
+
+    /** ADB mode in depth, for the ADB card. */
+    public static final class AdbStatus {
+        public boolean wirelessDebuggingOn;
+        public boolean paired;
+        public boolean enabled;
+        public boolean connected;
+        public boolean connecting;
+        public boolean projectMediaAllowed;
+        public long lastConnectedAt;
+        /** Most recent failure, real reason; "" when none / since
+         *  connected. */
+        public String lastFailure = "";
+    }
+
+    public static AdbStatus adbStatus(Context context) {
+        AdbStatus status = new AdbStatus();
+        status.wirelessDebuggingOn =
+                AdbMode.wirelessDebuggingOn(context);
+        status.paired = AdbMode.isPaired(context);
+        status.enabled = AdbMode.isEnabled(context);
+        status.connected = AdbMode.isConnected();
+        status.connecting = AdbMode.isConnecting();
+        status.projectMediaAllowed =
+                AdbMode.projectMediaAllowed(context);
+        status.lastConnectedAt =
+                ControlledStore.adbLastConnectedAt(context);
+        String error = AdbMode.lastError();
+        String detail = AdbMode.lastConnectDetail();
+        status.lastFailure = error != null && !error.isEmpty()
+                ? error : detail == null ? "" : detail;
+        return status;
+    }
+    // ------------------------------------------------------------ permissions
+    // No permission popups, ever: ADB grants everything it can
+    // silently (PermissionAutoGrant) and the settings page only
+    // shows the read-back result. The three Honor-owned rows
+    // below are the only manual ones; tapping one jumps
+    // straight to its system page (user-initiated navigation,
+    // no guide dialog, no toast).
+
+    public static final int PERM_AUTOSTART = 3;
+    public static final int PERM_BACKGROUND_POPUP = 7;
+    public static final int PERM_RISK_CONTROL = 13;
+    public static final int PERM_NOTIFICATION = 14;
+
+    /** Jump straight to the system page for a manual Honor
+     *  permission. Only the three manual rows call this. */
+    public static void openPermission(Activity activity, int which) {
+        switch (which) {
+            case PERM_NOTIFICATION: {
+                // Hard prerequisite for ADB pairing: the code
+                // is entered in the notification bar.
+                Intent intent = new Intent(Settings
+                        .ACTION_APP_NOTIFICATION_SETTINGS);
+                intent.putExtra(Settings.EXTRA_APP_PACKAGE,
+                        activity.getPackageName());
+                if (!tryStart(activity, intent)) {
+                    Intent details = new Intent(Settings
+                            .ACTION_APPLICATION_DETAILS_SETTINGS);
+                    details.setData(Uri.parse("package:"
+                            + activity.getPackageName()));
+                    tryStart(activity, details);
+                }
+                break;
+            }
+            case PERM_BACKGROUND_POPUP: {
+                Intent intent = new Intent();
+                intent.setComponent(new ComponentName(
+                        "com.hihonor.systemmanager",
+                        "com.hihonor.systemmanager.permission.ui"
+                                + ".activity"
+                                + ".PermissionSettingActivity"));
+                boolean started = tryStart(activity, intent);
+                if (!started) {
+                    Intent details = new Intent(Settings
+                            .ACTION_APPLICATION_DETAILS_SETTINGS);
+                    details.setData(Uri.parse("package:"
+                            + activity.getPackageName()));
+                    started = tryStart(activity, details);
+                }
+                // Self-check flag only once a page really
+                // opened; a dead tap must not flip the row to
+                // 已开启（自查）.
+                if (started) {
+                    ControlledStore
+                            .setBackgroundPopupVisited(activity);
+                }
+                break;
+            }
+            case PERM_AUTOSTART: {
+                Intent intent = new Intent();
+                intent.setComponent(new ComponentName(
+                        "com.hihonor.systemmanager",
+                        "com.hihonor.systemmanager.startupmgr.ui"
+                                + ".StartupNormalAppListActivity"));
+                boolean started = tryStart(activity, intent);
+                if (!started) {
+                    // No Honor startup manager on this ROM:
+                    // app details is the closest real page
+                    // (the tap used to do nothing at all).
+                    Intent details = new Intent(Settings
+                            .ACTION_APPLICATION_DETAILS_SETTINGS);
+                    details.setData(Uri.parse("package:"
+                            + activity.getPackageName()));
+                    started = tryStart(activity, details);
+                }
+                if (started) {
+                    ControlledStore.setAutostartVisited(activity);
+                }
+                break;
+            }
+            case PERM_RISK_CONTROL: {
+                // Honor 风控 lives in 系统管家 > 病毒查杀 >
+                // 已管控风险应用 (four switches: 连接网络 /
+                // 隐私权限 / 后台弹窗 / 通知). No ADB command
+                // clears it; jump as close as the ROM allows.
+                // The settings row itself carries the path text.
+                String[][] components = {
+                        {"com.hihonor.systemmanager",
+                                "com.hihonor.systemmanager"
+                                        + ".virus.ui.activity"
+                                        + ".VirusMainActivity"},
+                        {"com.hihonor.systemmanager",
+                                "com.hihonor.systemmanager"
+                                        + ".main.MainActivity"},
+                        {"com.hihonor.systemmanager",
+                                "com.hihonor.systemmanager"
+                                        + ".activity.MainActivity"},
+                };
+                boolean started = false;
+                for (String[] component : components) {
+                    Intent intent = new Intent();
+                    intent.setComponent(new ComponentName(
+                            component[0], component[1]));
+                    if (tryStart(activity, intent)) {
+                        started = true;
+                        break;
+                    }
+                }
+                if (!started) {
+                    Intent launch = activity.getPackageManager()
+                            .getLaunchIntentForPackage(
+                                    "com.hihonor.systemmanager");
+                    started = launch != null
+                            && tryStart(activity, launch);
+                    if (!started) {
+                        started = tryStart(activity, new Intent(
+                                Settings.ACTION_SECURITY_SETTINGS));
+                    }
+                }
+                if (started) {
+                    ControlledStore.setRiskControlVisited(activity);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    /** Some ROMs lack these settings screens; never crash. */
+    private static void safeStart(Activity activity, Intent intent) {
+        try {
+            activity.startActivity(intent);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** @return true when the intent actually started. */
+    private static boolean tryStart(Activity activity,
+                                    Intent intent) {
+        try {
+            activity.startActivity(intent);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ------------------------------------------------------------ actions
+
+    /**
+     * ADB pairing happens in the notification bar: post the
+     * pairing notification (RemoteInput for the 6-digit code,
+     * body tap opens wireless debugging, pairing port matched
+     * by mDNS). No permission prompt first: if notifications
+     * are not granted yet (fresh install, ADB not paired so
+     * nothing could auto-grant them), the settings page shows
+     * an inline code field instead — still no popup.
+     */
+    public static void startAdbPairing(Activity activity) {
+        adbMessage = "已发通知：点通知打开无线调试，"
+                + "再在通知栏输入配对码";
+        AdbPairing.start(activity);
+    }
+
+    /** Inline fallback pairing with a typed 6-digit code
+     *  (settings page field, shown only while the pairing
+     *  notification cannot surface). Result lands in
+     *  adbMessage + the ADB card state. */
+    public static void pairAdbWithCode(Activity activity,
+                                       String code) {
+        adbMessage = "正在配对…";
+        AdbMode.pairAndEnable(activity, code, (ok, message) -> {
+            adbMessage = message;
+        });
+    }
+
+    /** Inline ADB action result line ("" = none). */
+    public static String adbMessage() {
+        return adbMessage;
+    }
+
+    /** 重新连接： thorough reconnect to adbd + re-apply grants
+     *  (the same path as 直接授权 in the pairing notification),
+     *  then a silent full permission pass. Result is the ADB
+     *  card state + adbMessage; {@code onDone} refreshes. */
+    public static void reconnectAdb(Activity activity,
+                                    Runnable onDone) {
+        // Immediate line: the thorough reconnect can take a
+        // minute, the card must not sit silent until it ends.
+        adbMessage = "正在重新连接…";
+        AdbMode.reauthorize(activity, (ok, message) -> MAIN.post(
+                () -> {
+                    adbMessage = message;
+                    if (ok) {
+                        PermissionAutoGrant.grantAllAsync(activity);
+                    }
+                    if (onDone != null) onDone.run();
+                }));
+    }
+
+    /** 关闭 ADB: consent dialog comes back, input view-only. */
+    public static void disableAdb(Activity activity,
+                                  Runnable onDone) {
+        adbMessage = "正在关闭…";
+        AdbMode.disable(activity, (ok, message) -> MAIN.post(
+                () -> {
+                    adbMessage = message;
+                    if (onDone != null) onDone.run();
+                }));
+    }
+
+    /** Full icon sync, triggered only by the cloud config
+     *  (icon_sync_requested_at changed). There is deliberately
+     *  no on-phone button for this any more. */
+    static void syncIconsFromCloud(Context context) {
+        if (!paired(context)) return;
+        syncIcons(context, true, true);
+    }
+
+    // ------------------------------------------------------------ pairing
+
+    /** Inline pairing state line for the settings page. */
+    public static String pairMessage() {
+        return pairMessage;
+    }
+
+    public static boolean pairWaiting() {
+        return PAIR_POLLING.get();
+    }
+
+    /**
+     * Pairing by request, inline on the settings page (no
+     * dialog): tap 请求配对, the iPhone gets a push and the
+     * owner approves there (Face ID); this polls for the
+     * token and the pairing row shows 等待 iPhone 确认… /
+     * 配对成功 / the failure reason. Tapping again while
+     * waiting cancels.
+     */
+    public static void requestPairing(Activity activity,
+                                      Runnable onDone) {
+        if (PAIR_POLLING.get()) {
+            PAIR_POLLING.set(false);
+            pairMessage = "";
+            if (onDone != null) onDone.run();
+            return;
+        }
+        pairMessage = "等待 iPhone 确认…";
+        pollPairing(activity, onDone);
+    }
+
+    private static void pollPairing(Activity activity,
+                                    Runnable onDone) {
+        if (!PAIR_POLLING.compareAndSet(false, true)) return;
+        Context app = activity.getApplicationContext();
+        new Thread(() -> {
+            try {
+                JSONObject payload = new JSONObject();
+                String deviceName = Settings.Global.getString(
+                        app.getContentResolver(),
+                        Settings.Global.DEVICE_NAME);
+                payload.put("name",
+                        deviceName == null ? "" : deviceName);
+                payload.put("model", Build.MODEL);
+                JSONObject created = postJson(
+                        "https://113.44.75.227/api/device/pair-request",
+                        payload, null);
+                String id = created.optString("id");
+                String secret = created.optString("secret");
+                if (id.isEmpty() || secret.isEmpty()) {
+                    PAIR_POLLING.set(false);
+                    pairMessage = created.optString("error",
+                            "请求失败，稍后再试");
+                    MAIN.post(() -> {
+                        if (onDone != null) onDone.run();
+                    });
+                    return;
+                }
+                long deadline = System.currentTimeMillis() + 300000;
+                while (PAIR_POLLING.get()
+                        && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(2000);
+                    JSONObject statusPayload = new JSONObject();
+                    statusPayload.put("id", id);
+                    statusPayload.put("secret", secret);
+                    JSONObject status = postJson(
+                            "https://113.44.75.227"
+                                    + "/api/device/pair-request/status",
+                            statusPayload, null);
+                    String state = status.optString("state");
+                    if ("approved".equals(state)) {
+                        String token = status.optString("token");
+                        PAIR_POLLING.set(false);
+                        if (token.isEmpty()) break;
+                        ControlledStore.prefs(app).edit()
+                                .putString("token", token).apply();
+                        ControlledStore
+                                .clearTokenExpiredFlag(app);
+                        pairMessage = "配对成功";
+                        MAIN.post(() -> {
+                            reportApps(app);
+                            RemoteConfig.refreshNow();
+                            ShareLink.start(app);
+                            StandbyService.ensure(app, true);
+                            if (onDone != null) onDone.run();
+                        });
+                        return;
+                    }
+                    if ("rejected".equals(state)) {
+                        PAIR_POLLING.set(false);
+                        pairMessage = "配对被拒绝";
+                        MAIN.post(() -> {
+                            if (onDone != null) onDone.run();
+                        });
+                        return;
+                    }
+                    if ("expired".equals(state)) break;
+                }
+                if (PAIR_POLLING.getAndSet(false)) {
+                    pairMessage = "请求已过期，再试一次";
+                    MAIN.post(() -> {
+                        if (onDone != null) onDone.run();
+                    });
+                }
+            } catch (Exception e) {
+                PAIR_POLLING.set(false);
+                pairMessage = "网络异常，检查网络后再试";
+                MAIN.post(() -> {
+                    if (onDone != null) onDone.run();
+                });
+            }
+        }).start();
+    }
+
+    private static JSONObject postJson(String url, JSONObject payload,
+                                       String token) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection)
+                new URL(url).openConnection();
+        try {
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "application/json");
+            if (token != null) {
+                conn.setRequestProperty("Authorization",
+                        "Bearer " + token);
+            }
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(10000);
+            conn.setDoOutput(true);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(payload.toString()
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+            InputStream in = conn.getResponseCode() < 400
+                    ? conn.getInputStream() : conn.getErrorStream();
+            return new JSONObject(in == null ? "{}" : readFully(in));
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static String readFully(InputStream in) throws Exception {
+        try (InputStream stream = in;
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = stream.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+            return out.toString("UTF-8");
+        }
+    }
+
+    // ------------------------------------------------------------ icon / app sync
+
+    /** Report launcher apps so the controller can offer per-app
+     *  forwarding switches. Runs on open and after pairing. */
+    private static void reportApps(Context context) {
+        String token = ControlledStore.token(context);
+        if (token.isEmpty()) return;
+        Context app = context.getApplicationContext();
+        new Thread(() -> {
+            try {
+                PackageManager pm = app.getPackageManager();
+                Intent launcher = new Intent(Intent.ACTION_MAIN);
+                launcher.addCategory(Intent.CATEGORY_LAUNCHER);
+                JSONArray apps = new JSONArray();
+                Set<String> seen = new HashSet<>();
+                for (ResolveInfo info
+                        : pm.queryIntentActivities(launcher, 0)) {
+                    String pkg = info.activityInfo.packageName;
+                    if (pkg.equals(app.getPackageName())
+                            || !seen.add(pkg)) {
+                        continue;
+                    }
+                    int flags = info.activityInfo.applicationInfo.flags;
+                    JSONObject entry = new JSONObject();
+                    entry.put("pkg", pkg);
+                    entry.put("name", info.loadLabel(pm).toString());
+                    entry.put("system", (flags
+                            & (ApplicationInfo.FLAG_SYSTEM
+                                    | ApplicationInfo
+                                            .FLAG_UPDATED_SYSTEM_APP)) != 0);
+                    apps.put(entry);
+                }
+                JSONObject payload = new JSONObject();
+                payload.put("apps", apps);
+                postJson("https://113.44.75.227/api/android/apps",
+                        payload, token);
+            } catch (Exception ignored) {
+            }
+        }).start();
+    }
+
+    /** Upload every launcher icon so iPhone notifications can show
+     *  the real app icon. Automatic after pairing and on open;
+     *  silent runs never toast; unpaired is a no-op. */
+    private static void syncIcons(Context context, boolean silent,
+                                  boolean force) {
+        String token = ControlledStore.token(context);
+        if (token.isEmpty()) return;
+        if (!SYNCING_ICONS.compareAndSet(false, true)) return;
+        Context app = context.getApplicationContext();
+        new Thread(() -> {
+            int done = 0;
+            try {
+                PackageManager pm = app.getPackageManager();
+                Intent launcher = new Intent(Intent.ACTION_MAIN);
+                launcher.addCategory(Intent.CATEGORY_LAUNCHER);
+                Set<String> seen = new HashSet<>();
+                for (ResolveInfo info
+                        : pm.queryIntentActivities(launcher, 0)) {
+                    String pkg = info.activityInfo.packageName;
+                    if (!seen.add(pkg)) continue;
+                    Bitmap bitmap = null;
+                    try {
+                        Drawable drawable = info.loadIcon(pm);
+                        bitmap = Bitmap.createBitmap(144, 144,
+                                Bitmap.Config.ARGB_8888);
+                        Canvas canvas = new Canvas(bitmap);
+                        drawable.setBounds(0, 0, 144, 144);
+                        drawable.draw(canvas);
+                        ByteArrayOutputStream png =
+                                new ByteArrayOutputStream();
+                        bitmap.compress(Bitmap.CompressFormat.PNG,
+                                100, png);
+                        byte[] bytes = png.toByteArray();
+                        // Only upload icons that changed since the
+                        // last sync; re-uploading every icon on
+                        // every open hammered the little server.
+                        String hash = sha256Hex(bytes);
+                        if (!force && hash.equals(
+                                ControlledStore.iconHash(app, pkg))) {
+                            done++;
+                            continue;
+                        }
+                        JSONObject payload = new JSONObject();
+                        payload.put("pkg", pkg);
+                        payload.put("png", Base64.encodeToString(
+                                bytes, Base64.NO_WRAP));
+                        // One app failing must not abort the rest.
+                        int status = Forwarder.post(
+                                Forwarder.ICON_UPLOAD_ENDPOINT,
+                                payload, token);
+                        if (status == 200) {
+                            ControlledStore.setIconHash(app, pkg, hash);
+                            done++;
+                        } else if (status == 401) {
+                            // Pairing replaced server-side; surface
+                            // it as 配对已失效 instead of failing
+                            // silently.
+                            ControlledStore
+                                    .clearTokenExpired(app);
+                            break;
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (bitmap != null) bitmap.recycle();
+                    }
+                }
+            } finally {
+                SYNCING_ICONS.set(false);
+            }
+        }).start();
+    }
+
+    private static String sha256Hex(byte[] bytes) throws Exception {
+        byte[] digest = java.security.MessageDigest
+                .getInstance("SHA-256").digest(bytes);
+        StringBuilder hex = new StringBuilder();
+        for (byte b : digest) hex.append(String.format("%02x", b));
+        return hex.toString();
+    }
+}
