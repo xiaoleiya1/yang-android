@@ -37,3 +37,11 @@ GitHub Actions（`.github/workflows/build.yml`）：JDK 17 + Gradle 8.7，
 用 secret `YANG_DEBUG_KEYSTORE_B64` 恢复签名（固定钥匙，保证覆盖
 安装），`assembleDebug`，产物 artifact `YangController-apk`。
 本地：`gradle assembleDebug`（compileSdk 34 / minSdk 26 / Java 17）。
+
+## 5.0 (500)
+- 首页动态液态玻璃球/环形实时状态 + 权限红绿圆点（点红直达/一键授权）、局域网 IP/客户端、流量远程中继、当前控制通道、屏幕状态实时显示；诊断卡（通道/唤醒/权限/码率，可复制）。
+- 熄屏唤醒：WakeLock(ACQUIRE_CAUSES_WAKEUP) → ADB keyevent 224 → 仍熄屏才 26 → turn-screen-on 窗；远程连接/会话/输入/智能体指令自动唤醒并保持亮屏，锁屏走原解锁流程；Doze 健康闹钟保活。
+- 通道自动切换：局域网走 ADB 控制，非局域网走 relay 中继画面 + 无障碍操作（无障碍不可用时 ADB 兜底），首页/悬浮小字/诊断显示当前通道。
+- ADB 开启/连接后自动授予无障碍等全部可授权限；云端 config 可下发 permission_grant_requested_at/auto_grant 触发白名单授权。
+- 被控提示改左上角透明小字（不可触摸，不挡点击）；投屏码率/帧间隔按丢帧、编码耗时、帧大小自适应。
+- 智能体新增 wake / diagnostics / list_apps（全部软件）/ get_config；open_app 可按软件名打开并验证到前台。纯被控不变。

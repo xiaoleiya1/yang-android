@@ -1,0 +1,164 @@
+package com.yang.controller;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.RadialGradient;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.SweepGradient;
+import android.os.SystemClock;
+import android.view.View;
+
+/** 首页动态状态球 (2.5): a liquid-glass sphere with rotating
+ *  sky→mint→yellow rings, drawn from the wall clock so the
+ *  once-a-second page rebuild never restarts the motion.
+ *  State drives colour + speed: connected breathes slowly in
+ *  mint, being controlled spins faster in sky, needs-setup
+ *  pulses warm yellow, offline sits dim red. Pure canvas,
+ *  no allocation in onDraw beyond gradients cached per size. */
+public class OrbView extends View {
+    public static final int MODE_OFFLINE = 0;
+    public static final int MODE_CONNECTED = 1;
+    public static final int MODE_ACTIVE = 2;
+    public static final int MODE_SETUP = 3;
+
+    private int mode = MODE_SETUP;
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF arcRect = new RectF();
+    private RadialGradient sphereGradient;
+    private int gradientSize;
+    private boolean attached;
+
+    public OrbView(Context context) {
+        super(context);
+        setLayerType(LAYER_TYPE_SOFTWARE, null);
+    }
+
+    public void setMode(int newMode) {
+        if (mode != newMode) {
+            mode = newMode;
+            invalidate();
+        }
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        attached = true;
+        postInvalidateOnAnimation();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        attached = false;
+        super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        int w = getWidth();
+        int h = getHeight();
+        if (w <= 0 || h <= 0) return;
+        float cx = w / 2f;
+        float cy = h / 2f;
+        float base = Math.min(w, h) / 2f;
+        long now = SystemClock.uptimeMillis();
+        double t = now / 1000.0;
+        float speed = mode == MODE_ACTIVE ? 1.6f
+                : mode == MODE_CONNECTED ? 0.55f
+                : mode == MODE_SETUP ? 0.9f : 0.25f;
+        float breathe = 1f + 0.035f
+                * (float) Math.sin(t * (mode == MODE_ACTIVE
+                        ? 3.2 : 1.6));
+        float sphereR = base * 0.62f * breathe;
+
+        int accent = mode == MODE_ACTIVE ? Ui.SKY
+                : mode == MODE_CONNECTED ? Ui.MINT_DEEP
+                : mode == MODE_SETUP ? Ui.YELLOW
+                : 0xFFE0655A;
+
+        // Soft halo.
+        paint.setStyle(Paint.Style.FILL);
+        paint.setShader(new RadialGradient(cx, cy, base,
+                new int[]{Ui.withAlpha(accent, 0x38),
+                        Ui.withAlpha(accent, 0x00)},
+                new float[]{0.55f, 1f}, Shader.TileMode.CLAMP));
+        canvas.drawCircle(cx, cy, base, paint);
+        paint.setShader(null);
+
+        // Rotating liquid rings (two arcs, opposite ways).
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        float ringR = base * 0.86f;
+        arcRect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
+        paint.setStrokeWidth(base * 0.055f);
+        paint.setShader(new SweepGradient(cx, cy,
+                new int[]{Ui.SKY, Ui.MINT, Ui.YELLOW, Ui.SKY},
+                null));
+        float start = (float) ((t * 70 * speed) % 360);
+        canvas.drawArc(arcRect, start, 235, false, paint);
+        paint.setShader(null);
+        paint.setColor(Ui.withAlpha(accent, 0xB3));
+        paint.setStrokeWidth(base * 0.04f);
+        float ring2 = base * 0.74f;
+        arcRect.set(cx - ring2, cy - ring2, cx + ring2, cy + ring2);
+        canvas.drawArc(arcRect,
+                (float) (360 - (t * 50 * speed) % 360), 150,
+                false, paint);
+
+        // Glass sphere: offset radial light, liquid tint that
+        // slowly drifts (the highlight orbits a little).
+        float driftX = (float) Math.sin(t * 0.7 * speed)
+                * sphereR * 0.12f;
+        float driftY = (float) Math.cos(t * 0.55 * speed)
+                * sphereR * 0.10f;
+        if (sphereGradient == null
+                || gradientSize != Math.round(sphereR)) {
+            gradientSize = Math.round(sphereR);
+            sphereGradient = new RadialGradient(
+                    -sphereR * 0.35f, -sphereR * 0.4f,
+                    sphereR * 1.9f,
+                    new int[]{0xF2FFFFFF,
+                            Ui.withAlpha(Ui.SKY_LIGHT, 0xD9),
+                            Ui.withAlpha(Ui.MINT, 0xC7),
+                            Ui.withAlpha(Ui.YELLOW, 0xB3)},
+                    new float[]{0f, 0.38f, 0.72f, 1f},
+                    Shader.TileMode.CLAMP);
+        }
+        canvas.save();
+        canvas.translate(cx + driftX, cy + driftY);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setShader(sphereGradient);
+        canvas.drawCircle(0, 0, sphereR, paint);
+        paint.setShader(null);
+        // Specular highlight.
+        paint.setColor(0xCCFFFFFF);
+        canvas.save();
+        canvas.translate(-sphereR * 0.36f, -sphereR * 0.44f);
+        canvas.rotate(-24);
+        canvas.drawOval(new RectF(-sphereR * 0.30f,
+                -sphereR * 0.13f, sphereR * 0.30f,
+                sphereR * 0.13f), paint);
+        canvas.restore();
+        // Glass rim.
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(Math.max(1f, base * 0.012f));
+        paint.setColor(0x99FFFFFF);
+        canvas.drawCircle(0, 0, sphereR, paint);
+        canvas.restore();
+
+        // State core dot, pulsing while active/setup.
+        float pulse = mode == MODE_CONNECTED
+                ? 1f : 1f + 0.25f * (float) Math.sin(t * 4);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(accent);
+        canvas.drawCircle(cx, cy, base * 0.075f * pulse, paint);
+        paint.setColor(Color.WHITE);
+        canvas.drawCircle(cx, cy, base * 0.032f * pulse, paint);
+
+        if (attached) postInvalidateDelayed(33);
+    }
+}

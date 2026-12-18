@@ -298,6 +298,31 @@ final class LanServer {
         if (client != null) client.offerBinary(payload);
     }
 
+    static boolean isListening() {
+        return STARTED.get();
+    }
+
+    static boolean nsdRegistered() {
+        return nsdRegistered;
+    }
+
+    /** 局域网客户端实时状态 for the home page. */
+    static String clientState() {
+        synchronized (LOCK) {
+            if (current == null) {
+                return candidate != null ? "连接验证中" : "无客户端";
+            }
+            switch (current.state) {
+                case WATCHING: return "观看中 " + current.ip;
+                case WAITING: return "等待共享 " + current.ip;
+                case VERIFIED: return "已连接 " + current.ip;
+                default: return "连接中 " + current.ip;
+            }
+        }
+    }
+
+    static volatile long droppedFrames;
+
     static boolean isWatching() {
         synchronized (LOCK) {
             return current != null && current.state == State.WATCHING;
@@ -855,13 +880,14 @@ final class LanServer {
                 inputWindowCount = 0;
             }
             if (++inputWindowCount > MAX_INPUT_PER_SECOND) return;
-            AdbInput.handleInput(appContext, message);
+            AdbInput.handleInput(appContext, message, true);
         }
 
         // ------------------------------------------------ write side
 
         void offerBinary(byte[] payload) {
             if (closed.get() || state != State.WATCHING) return;
+            if (pendingBinary != null) droppedFrames++;
             pendingBinary = payload; // latest wins, stale dropped
             signalWriter();
         }

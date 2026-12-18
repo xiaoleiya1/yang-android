@@ -92,6 +92,15 @@ final class PermissionAutoGrant {
             "RUN_IN_BACKGROUND",
             "RUN_ANY_IN_BACKGROUND",
             "PROJECT_MEDIA",
+            // 白名单扩充 (2.5): background/foreground-service,
+            // exact-alarm watchdog, media projection, wake.
+            "START_FOREGROUND",
+            "SCHEDULE_EXACT_ALARM",
+            "WAKE_LOCK",
+            "TURN_SCREEN_ON",
+            "MANAGE_ONGOING_CALLS",
+            "ACCESS_NOTIFICATIONS",
+            "GET_USAGE_STATS",
     };
 
     /** A grant pass is running (settings page shows 正在自动
@@ -138,13 +147,22 @@ final class PermissionAutoGrant {
      *  missing, at most once per 10 minutes, and the result
      *  is read back on the settings page rows. */
     static void ensureAsync(Context context) {
+        ensureAsync(context, false);
+    }
+
+    /** @param force remote-connect / ADB-just-enabled trigger:
+     *  skip the 10-minute throttle (still one pass at a time,
+     *  still only when something grantable is missing). ADB
+     *  开启后自动给无障碍等全部可授权限走这条。 */
+    static void ensureAsync(Context context, boolean force) {
         try {
             if (context == null
                     || !AdbMode.isPaired(context)
                     || !AdbMode.isEnabled(context)
                     || !anyAutoGrantableMissing(context)
-                    || System.currentTimeMillis() - lastEnsureAt
-                            < 10 * 60 * 1000L
+                    || (System.currentTimeMillis() - lastEnsureAt
+                            < (force ? 2 * 60 * 1000L
+                                    : 10 * 60 * 1000L))
                     || !ENSURING.compareAndSet(false, true)) {
                 return;
             }
@@ -247,7 +265,12 @@ final class PermissionAutoGrant {
         commands.add(ops.toString());
         commands.add("cmd deviceidle whitelist +" + pkg
                 + "; am set-standby-bucket " + pkg
-                + " active");
+                + " active"
+                // 白名单: never restrict background, keep the
+                // standby FGS + watchdog alive in doze.
+                + "; cmd appops set --uid " + pkg
+                + " RUN_ANY_IN_BACKGROUND allow"
+                + "; cmd deviceidle whitelist +" + pkg);
         String listener = new ComponentName(context,
                 NotifyListener.class).flattenToString();
         commands.add("cmd notification allow_listener "

@@ -235,6 +235,10 @@ final class AgentControl {
             case "permission_status": return "查权限";
             case "grant_permissions": return "一键授权";
             case "revoke_permissions": return "撤销权限";
+            case "wake": return "唤醒屏幕";
+            case "diagnostics": return "诊断";
+            case "list_apps": return "读取软件";
+            case "get_config": return "读取配置";
             default: return "指令";
         }
     }
@@ -773,68 +777,28 @@ final class AgentControl {
     private static PowerManager.WakeLock ensureAwake(
             Context context, JSONObject command, String type)
             throws Fail {
-        PowerManager power = null;
-        try {
-            power = (PowerManager) context.getSystemService(
-                    Context.POWER_SERVICE);
-        } catch (Throwable ignored) {
+        // 熄屏唤醒 (2.5): multi-route Wake (WakeLock causes-
+        // wakeup -> ADB 224 -> ADB 26 while verified off ->
+        // turn-screen-on activity), verified by isInteractive.
+        // Hold bright for the command chain; a lock command
+        // releases instead so it can actually go dark.
+        boolean lockKey = "key".equals(type) && "lock".equals(
+                str(command, "key").trim()
+                        .toLowerCase(Locale.ROOT));
+        if (lockKey) {
+            Wake.releaseSession();
+            return null;
         }
-        boolean interactive = power == null
-                || power.isInteractive();
-        PowerManager.WakeLock wakeLock = null;
-        if (power != null) {
+        if (!Wake.wake(context, "agent-" + type, 180000)) {
+            JSONObject detail = new JSONObject();
             try {
-                @SuppressWarnings("deprecation")
-                // No ON_AFTER_RELEASE: its user-activity poke
-                // could re-light the screen right after a
-                // key lock command.
-                PowerManager.WakeLock lock = power.newWakeLock(
-                        PowerManager.SCREEN_BRIGHT_WAKE_LOCK
-                                | PowerManager
-                                        .ACQUIRE_CAUSES_WAKEUP,
-                        "yang:agent-control");
-                lock.setReferenceCounted(false);
-                // Cap at 3 minutes: a leaked lock (process
-                // death aside) can never keep the phone awake
-                // all night; the longest batch fits inside.
-                lock.acquire(180000);
-                wakeLock = lock;
-            } catch (Throwable ignored) {
-                wakeLock = null;
+                detail.put("screen_on", false);
+                detail.put("wake_method", Wake.lastMethod);
+            } catch (Exception ignored) {
             }
-        }
-        if (!interactive) {
-            interactive = waitInteractive(power, 3000);
-            if (!interactive) {
-                // WakeLock refused (some ROMs): ADB wakeup
-                // keyevent is the fallback, fixed command.
-                try {
-                    AdbMode.shellAgent(context,
-                            "input keyevent 224", 5000);
-                } catch (Throwable ignored) {
-                }
-                interactive = waitInteractive(power, 2000);
-            }
-            if (!interactive) {
-                if (wakeLock != null) {
-                    try {
-                        wakeLock.release();
-                    } catch (Throwable ignored) {
-                    }
-                }
-                throw new Fail("息屏唤醒失败，请手动亮屏后重试");
-            }
-            // Let the display/keyguard settle before acting
-            // (a screenshot in the first frames can be black).
-            sleepQuietly(350);
+            throw new Fail("息屏唤醒失败，请手动亮屏后重试", detail);
         }
         if (needsUnlocked(command, type) && isLocked(context)) {
-            if (wakeLock != null) {
-                try {
-                    wakeLock.release();
-                } catch (Throwable ignored) {
-                }
-            }
             JSONObject detail = new JSONObject();
             try {
                 detail.put("locked", true);
@@ -843,7 +807,7 @@ final class AgentControl {
             }
             throw new Fail("锁屏中：请先解锁手机再执行", detail);
         }
-        return wakeLock;
+        return null;
     }
 
     /** Whether this command needs an unlocked screen. A
@@ -873,6 +837,10 @@ final class AgentControl {
             case "permission_status":
             case "grant_permissions":
             case "revoke_permissions":
+            case "wake":
+            case "diagnostics":
+            case "list_apps":
+            case "get_config":
             case "wait":
                 return true;
             case "key": {
@@ -1206,6 +1174,39 @@ final class AgentControl {
                 outcome.json = PermissionAutoGrant
                         .revokeAllJson(context);
                 outcome.text = "已撤销权限";
+                break;
+            case "wake": {
+                boolean on = Wake.wake(context, "agent-wake",
+                        180000);
+                JSONObject wakeJson = Wake.json(context);
+                outcome.json = wakeJson;
+                outcome.text = on
+                        ? (Wake.locked(context)
+                                ? "已唤醒（锁屏中）" : "已唤醒")
+                        : "唤醒失败";
+                if (!on) {
+                    throw new Fail("息屏唤醒失败（"
+                            + Wake.lastMethod + "）", wakeJson);
+                }
+                break;
+            }
+            case "diagnostics":
+                outcome.json = Diagnostics.json(context);
+                outcome.text = "已读取诊断";
+                break;
+            case "list_apps": {
+                org.json.JSONArray apps =
+                        Diagnostics.listAppsJson(context);
+                JSONObject result = new JSONObject();
+                result.put("apps", apps);
+                result.put("count", apps.length());
+                outcome.json = result;
+                outcome.text = "已读取 " + apps.length() + " 个软件";
+                break;
+            }
+            case "get_config":
+                outcome.json = Diagnostics.configJson(context);
+                outcome.text = "已读取配置";
                 break;
             case "batch":
                 return executeBatch(context, step);
@@ -2089,14 +2090,10 @@ final class AgentControl {
      *  reuses the draw motionevent stroke. */
     private static String unlock(Context context, JSONObject step)
             throws Exception {
-        if (!screenOn(context)) {
-            try {
-                AdbMode.shellAgent(context,
-                        "input keyevent 224", 5000);
-            } catch (Throwable ignored) {
-            }
-            sleepQuietly(600);
+        if (!Wake.wake(context, "agent-unlock", 180000)) {
+            throw new Fail("息屏唤醒失败，请手动亮屏后重试");
         }
+        sleepQuietly(250);
         if (!isLocked(context)) {
             return "已解锁（本来就没锁）";
         }
@@ -3585,8 +3582,13 @@ final class AgentControl {
         String name = target == null ? "" : target.trim();
         String pkg = resolvePackageName(name);
         if (pkg == null) {
-            throw new Fail("应用包名不合法"
-                    + "（可用包名或常用应用名，如微信、抖音）");
+            // 按已装软件的显示名打开（读取全部软件后匹配）：
+            // exact label first, then unique contains.
+            pkg = resolveByLabel(context, name);
+        }
+        if (pkg == null) {
+            throw new Fail("没找到这个应用"
+                    + "（可用包名、常用名或已装软件名，如微信）");
         }
         boolean alias = !pkg.equals(name);
         // Already-foreground check via accessibility only:
@@ -3636,7 +3638,11 @@ final class AgentControl {
                 if (!lower.contains("error")
                         && !lower.contains("exception")
                         && !out.contains("does not exist")) {
-                    return openedLabel(name, pkg, alias);
+                    if (waitForeground(context, pkg, 3000)) {
+                        return openedLabel(name, pkg, alias);
+                    }
+                    // Started but not foreground (splash/OEM
+                    // gate): fall through to monkey retry.
                 }
                 // Stale cached component (app updated):
                 // drop it so monkey / next resolve is fresh.
@@ -3660,6 +3666,12 @@ final class AgentControl {
             throw new Fail("打开应用失败：可能未安装 "
                     + (alias ? name + "（" + pkg + "）" : pkg));
         }
+        if (AgentAccessibilityService.isConnected()
+                && !waitForeground(context, pkg, 4000)) {
+            throw new Fail("打开应用失败："
+                    + openedLabel(name, pkg, alias)
+                    + " 未到前台（可能被系统拦截）");
+        }
         return openedLabel(name, pkg, alias);
     }
 
@@ -3668,6 +3680,52 @@ final class AgentControl {
         return alias
                 ? "已打开 " + name + "（" + pkg + "）"
                 : "已打开 " + pkg;
+    }
+
+    private static boolean waitForeground(Context context,
+                                          String pkg,
+                                          long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (pkg.equals(AgentAccessibilityService
+                    .foregroundPackage())) {
+                return true;
+            }
+            sleepQuietly(150);
+        }
+        return pkg.equals(AgentAccessibilityService
+                .foregroundPackage());
+    }
+
+    /** Installed-app label -> package (exact, then unique
+     *  contains; launcher apps preferred). Null when no
+     *  unambiguous match. */
+    private static String resolveByLabel(Context context,
+                                         String name) {
+        if (name == null || name.isEmpty()) return null;
+        String exact = null;
+        String contains = null;
+        int containsCount = 0;
+        for (android.content.pm.ApplicationInfo info
+                : Diagnostics.installedApps(context)) {
+            String label = String.valueOf(info.loadLabel(
+                    context.getPackageManager())).trim();
+            boolean launcher = context.getPackageManager()
+                    .getLaunchIntentForPackage(
+                            info.packageName) != null;
+            if (!launcher) continue;
+            if (label.equalsIgnoreCase(name)) {
+                exact = info.packageName;
+                break;
+            }
+            if (label.toLowerCase(Locale.ROOT).contains(
+                    name.toLowerCase(Locale.ROOT))) {
+                contains = info.packageName;
+                containsCount++;
+            }
+        }
+        return exact != null ? exact
+                : containsCount == 1 ? contains : null;
     }
 
     /** @return validated "pkg/activity" component, or null.

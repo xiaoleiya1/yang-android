@@ -75,6 +75,25 @@ final class ShareLink {
             new LinkedBlockingQueue<>(64);
     private static final Object WRITER_SIGNAL = new Object();
     private static volatile byte[] pendingBinary;
+    // Writer stats for adaptive bitrate + diagnostics.
+    static volatile long droppedBinary;
+    static volatile long binaryFrames;
+    static volatile long binaryBytes;
+    static volatile long lastWriteMs;
+
+    static JSONObject writerStatsJson() {
+        JSONObject out = new JSONObject();
+        try {
+            out.put("dropped", droppedBinary);
+            out.put("frames", binaryFrames);
+            out.put("bytes", binaryBytes);
+            out.put("last_write_ms", lastWriteMs);
+            out.put("relay_online", relayOnline);
+            out.put("viewers", relayViewers);
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
     private static volatile int connectionGeneration;
 
     /** True while ScreenShareService is capturing. */
@@ -355,7 +374,7 @@ final class ShareLink {
                 // guests' input is dropped by the relay, and
                 // AdbInput drops everything while ADB mode is
                 // off or adbd is unreachable (view-only).
-                AdbInput.handleInput(appContext, message);
+                AdbInput.handleInput(appContext, message, false);
             }
         } catch (Exception ignored) {
         }
@@ -394,6 +413,9 @@ final class ShareLink {
         relayOwners = owners;
         relayGuests = guests;
         viewerConnected = viewers > 0;
+        if (viewers > 0 && appContext != null) {
+            Wake.wakeAsync(appContext, "relay-session", 600000);
+        }
     }
 
     /** No relay viewers any more (session_end, consent refused,
@@ -416,6 +438,18 @@ final class ShareLink {
      *  one is pending is folded into it, and the answer is
      *  reported to whichever sides are waiting. */
     static void requestConsent(boolean fromRelay) {
+        // 远程连接自动唤醒: a viewer ask on a dark screen lights
+        // it first (WakeLock/ADB 224/26/turn-screen-on), and the
+        // session hold keeps it bright while watched. Parallel
+        // with the consent pop, whose own turn-screen-on is
+        // another wake route.
+        if (appContext != null) {
+            Wake.wakeAsync(appContext,
+                    fromRelay ? "relay-connect" : "lan-connect",
+                    600000);
+            // 云端/远程控制前自动补齐白名单权限（含无障碍）。
+            PermissionAutoGrant.ensureAsync(appContext, true);
+        }
         if (sharing) {
             sendRegister();
             return;
@@ -581,6 +615,7 @@ final class ShareLink {
 
     /** Consent granted and capture is starting. */
     static void onSharingStarted() {
+        if (appContext != null) Wake.hold(appContext, 600000);
         consentPending = false;
         consentToken++;
         consentFromRelay = false;
@@ -603,6 +638,9 @@ final class ShareLink {
      *  or because the last viewer left. */
     static void onSharingStopped(boolean notifyRelay) {
         sharing = false;
+        if (!LanServer.hasWatchingOrWaitingClient()) {
+            Wake.releaseSession();
+        }
         clearRelayViewers();
         consentPending = false;
         consentToken++;
@@ -628,6 +666,7 @@ final class ShareLink {
     private static void sendFrame(int opcode, byte[] payload) {
         if (socketOut == null) return;
         if (opcode == 0x2) {
+            if (pendingBinary != null) droppedBinary++;
             pendingBinary = payload;
         } else if (!CONTROL_QUEUE.offer(new OutFrame(opcode, payload))) {
             closeSocket(); // peer not reading; do not pile up
@@ -650,7 +689,12 @@ final class ShareLink {
                 byte[] binary = pendingBinary;
                 if (binary != null) {
                     pendingBinary = null;
+                    long writeStart = System.currentTimeMillis();
                     writeFrame(out, 0x2, binary);
+                    lastWriteMs = System.currentTimeMillis()
+                            - writeStart;
+                    binaryFrames++;
+                    binaryBytes += binary.length;
                     continue;
                 }
                 // Re-check under the lock so an offer between the

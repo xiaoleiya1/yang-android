@@ -230,6 +230,7 @@ public class StandbyService extends Service {
         RUNNING.set(true);
         STARTING.set(false);
         raiseStandbyThreads();
+        scheduleHealthAlarm(this);
         healthHandler.removeCallbacks(healthRunnable);
         healthHandler.postDelayed(healthRunnable, 60000);
         // ADB grants (PROJECT_MEDIA / full-screen intent)
@@ -334,6 +335,30 @@ public class StandbyService extends Service {
         super.onDestroy();
     }
 
+    /** Doze-proof health alarm: the 1-min handler pauses in
+     *  deep doze (screen off for hours), which is exactly when
+     *  a remote wake must still find the relay/agent links
+     *  alive. setAndAllowWhileIdle every ~10 min re-runs the
+     *  self-heal (links, ADB, grants) without holding a CPU
+     *  wakelock around the clock. */
+    static void scheduleHealthAlarm(Context context) {
+        try {
+            AlarmManager alarm = (AlarmManager) context
+                    .getSystemService(Context.ALARM_SERVICE);
+            if (alarm == null) return;
+            Intent tick = new Intent(context, RestartReceiver.class);
+            tick.setAction("com.yang.controller.HEALTH_TICK");
+            PendingIntent pending = PendingIntent.getBroadcast(
+                    context, 5, tick,
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                            | PendingIntent.FLAG_IMMUTABLE);
+            alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,
+                    System.currentTimeMillis() + 10 * 60 * 1000L,
+                    pending);
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** Alarm target after a Recents swipe (see onTaskRemoved). */
     public static class RestartReceiver extends BroadcastReceiver {
         @Override
@@ -341,6 +366,7 @@ public class StandbyService extends Service {
             Forwarder.appContext = context.getApplicationContext();
             ensure(context, true);
             healthTick(context);
+            scheduleHealthAlarm(context);
         }
     }
 

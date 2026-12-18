@@ -154,11 +154,13 @@ final class OverlayStatus {
             sources.add("智能体 First · " + status.agentCommand);
             since = earliest(since, status.agentSince);
         }
-        String title = "正在被控 · " + String.join(" · ", sources);
-        String detail = since > 0
-                ? clock(since) + " 开始 · 已持续 " + elapsed(since)
-                : "";
-        show(title, detail);
+        // 左上角透明小字 (2.5): one small line — who + channel
+        // + elapsed. No card, no close button, not touchable,
+        // so it never eats a remote tap in the corner.
+        String title = "被控中 · " + String.join(" · ", sources)
+                + " · " + AdbInput.currentChannel()
+                + (since > 0 ? " · " + elapsed(since) : "");
+        show(title, "");
     }
 
     private static long earliest(long current, long candidate) {
@@ -235,25 +237,21 @@ final class OverlayStatus {
                 app.getSystemService(Context.WINDOW_SERVICE);
         pill = new LinearLayout(app);
         pill.setOrientation(LinearLayout.VERTICAL);
-        pill.setPadding(Ui.dp(app, 14), Ui.dp(app, 9),
-                Ui.dp(app, 14), Ui.dp(app, 9));
-        // Near-opaque sky-mint-yellow liquid glass, flat, no
-        // border — same family as the settings cards, just
-        // translucent enough to read as floating.
-        GradientDrawable bg = new GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                Ui.dark(app)
-                        ? new int[]{0xF01A2E3A, 0xF01C332E, 0xF033301E}
-                        : new int[]{0xF2E9F6FE, 0xF2E7FBF5, 0xF2FEF8E7});
-        bg.setCornerRadius(Ui.dp(app, 16));
+        pill.setPadding(Ui.dp(app, 8), Ui.dp(app, 3),
+                Ui.dp(app, 8), Ui.dp(app, 3));
+        // Transparent: faint dark wash only, so the small text
+        // stays readable over any app without a floating card.
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0x2E10202A);
+        bg.setCornerRadius(Ui.dp(app, 8));
         pill.setBackground(bg);
-        pill.setElevation(Ui.dp(app, 6));
+        pill.setElevation(0);
 
         LinearLayout titleRow = new LinearLayout(app);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
         View dot = new View(app);
-        int dotSize = Ui.dp(app, 7);
+        int dotSize = Ui.dp(app, 5);
         dot.setLayoutParams(
                 new LinearLayout.LayoutParams(dotSize, dotSize));
         GradientDrawable dotShape = new GradientDrawable();
@@ -262,10 +260,10 @@ final class OverlayStatus {
         dot.setBackground(dotShape);
         titleRow.addView(dot);
         titleView = new TextView(app);
-        titleView.setTextSize(13);
+        titleView.setTextSize(10);
         titleView.setTypeface(Typeface.create(
                 "sans-serif-medium", Typeface.NORMAL));
-        titleView.setTextColor(Ui.ink(app));
+        titleView.setTextColor(0xE6FFFFFF);
         titleView.setPadding(Ui.dp(app, 7), 0, 0, 0);
         titleView.setSingleLine(true);
         // A long agent command must not stretch the pill past
@@ -275,14 +273,8 @@ final class OverlayStatus {
         titleView.setMaxWidth(Math.max(Ui.dp(app, 120), maxTextW));
         titleView.setEllipsize(TextUtils.TruncateAt.END);
         titleRow.addView(titleView);
-        TextView close = new TextView(app);
-        close.setText("×");
-        close.setTextSize(16);
-        close.setTextColor(Ui.muted(app));
-        close.setPadding(Ui.dp(app, 10), 0, Ui.dp(app, 2), 0);
-        close.setClickable(true);
-        close.setOnClickListener(v -> setEnabled(app, false));
-        titleRow.addView(close);
+        // No close button: the pill is not touchable (below);
+        // the settings-page toggle owns on/off.
         pill.addView(titleRow);
 
         detailView = new TextView(app);
@@ -305,21 +297,22 @@ final class OverlayStatus {
                         : WindowManager.LayoutParams.TYPE_PHONE,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams
+                                .FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams
                                 .FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.TOP | Gravity.START;
-        SharedPreferences prefs = prefs();
-        int screenW = app.getResources()
-                .getDisplayMetrics().widthPixels;
-        params.x = prefs.getInt("overlay_x", screenW);
-        params.y = prefs.getInt("overlay_y", Ui.dp(app, 72));
-        if (params.x >= screenW) {
-            // First show (or a narrower screen): top-right,
-            // clear of the status bar and most app content.
-            params.x = Math.max(0, screenW - Ui.dp(app, 240));
+        // Fixed top-left, just under the status bar.
+        int statusBar = 0;
+        int resId = app.getResources().getIdentifier(
+                "status_bar_height", "dimen", "android");
+        if (resId > 0) {
+            statusBar = app.getResources()
+                    .getDimensionPixelSize(resId);
         }
+        params.x = Ui.dp(app, 8);
+        params.y = statusBar + Ui.dp(app, 6);
         clampPosition();
-        pill.setOnTouchListener(new DragListener());
     }
 
     private static SharedPreferences prefs() {

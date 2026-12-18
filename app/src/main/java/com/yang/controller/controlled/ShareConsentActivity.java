@@ -3,7 +3,9 @@ package com.yang.controller.controlled;
 import android.app.Activity;
 import android.content.Intent;
 import android.media.projection.MediaProjectionManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.WindowManager;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -46,6 +48,32 @@ public class ShareConsentActivity extends Activity {
             return;
         }
         owner = true;
+        // 熄屏唤醒: a remote ask on a dark screen must light it
+        // (over the keyguard) or capture is black / the consent
+        // never surfaces. Secure lock stays for unlock flow;
+        // swipe-only lock is dismissed.
+        try {
+            if (Build.VERSION.SDK_INT >= 27) {
+                setShowWhenLocked(true);
+                setTurnScreenOn(true);
+            }
+            getWindow().addFlags(
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                            | WindowManager.LayoutParams
+                                    .FLAG_SHOW_WHEN_LOCKED
+                            | WindowManager.LayoutParams
+                                    .FLAG_TURN_SCREEN_ON);
+            android.app.KeyguardManager keyguard =
+                    (android.app.KeyguardManager) getSystemService(
+                            KEYGUARD_SERVICE);
+            if (keyguard != null && keyguard.isKeyguardLocked()
+                    && !keyguard.isKeyguardSecure()
+                    && Build.VERSION.SDK_INT >= 26) {
+                keyguard.requestDismissKeyguard(this, null);
+            }
+            Wake.hold(this, 600000);
+        } catch (Throwable ignored) {
+        }
         try {
             MediaProjectionManager manager = (MediaProjectionManager)
                     getSystemService(MEDIA_PROJECTION_SERVICE);

@@ -99,6 +99,13 @@ public class MainActivity extends Activity {
             new Controlled.PushStatus();
     private Controlled.BackupStatus backup =
             new Controlled.BackupStatus();
+    private boolean diagExpanded;
+    private boolean firstBuild = true;
+    private boolean screenOn = true;
+    private boolean screenLocked;
+    private String channel = "";
+    private String lanIp = "";
+    private String lanClient = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -198,6 +205,14 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
             push = new Controlled.PushStatus();
         }
+        screenOn = state(() -> Controlled.screenOn(this));
+        screenLocked = state(() -> Controlled.screenLocked(this));
+        try { channel = Controlled.currentChannel(); }
+        catch (Throwable ignored) { channel = ""; }
+        try { lanIp = Controlled.lanIp(this); }
+        catch (Throwable ignored) { lanIp = ""; }
+        try { lanClient = Controlled.lanClientState(); }
+        catch (Throwable ignored) { lanClient = ""; }
         accessibilityDisconnected = permissions[1]
                 && !state(() -> Controlled
                         .accessibilityConnected());
@@ -262,6 +277,12 @@ public class MainActivity extends Activity {
                 .append('|').append(backup.updatedAt)
                 .append('|').append(backup.queue)
                 .append('|').append(backup.target)
+                .append('|').append(screenOn)
+                .append('|').append(screenLocked)
+                .append('|').append(channel)
+                .append('|').append(lanIp)
+                .append('|').append(lanClient)
+                .append('|').append(diagExpanded)
                 .append('|').append(UpdateChecker.hasUpdate())
                 .append('|').append(UpdateChecker.statusText());
         return sig.toString();
@@ -333,6 +354,18 @@ public class MainActivity extends Activity {
         View manual = manualCard();
         if (manual != null) root.addView(manual, cardParams(12));
         root.addView(overlayCard(), cardParams(12));
+        root.addView(diagnosticsCard(), cardParams(12));
+        if (firstBuild) {
+            firstBuild = false;
+            for (int i = 0; i < root.getChildCount(); i++) {
+                View child = root.getChildAt(i);
+                child.setAlpha(0f);
+                child.setTranslationY(Ui.dp(this, 14));
+                child.animate().alpha(1f).translationY(0)
+                        .setDuration(420)
+                        .setStartDelay(i * 70L).start();
+            }
+        }
 
         String updateStatus = UpdateChecker.statusText();
         TextView version = Ui.sub(this, "版本 "
@@ -390,6 +423,9 @@ public class MainActivity extends Activity {
         }
         boolean connected = paired && (control.relayOnline
                 || control.agentWsHealthy);
+        card.addView(hero(connected));
+        card.addView(permissionDots());
+        card.addView(divider());
         String connectionLine;
         if (!paired) {
             connectionLine = tokenExpired
@@ -439,12 +475,205 @@ public class MainActivity extends Activity {
         card.addView(divider());
         card.addView(statusRow("被控状态", control.active(),
                 control.active() ? "正在被控" : "待命"));
+        card.addView(divider());
+        card.addView(statusRow("控制通道", control.active(),
+                channel));
+        card.addView(divider());
+        card.addView(statusRow("局域网", !lanIp.isEmpty(),
+                lanIp.isEmpty() ? "未连 Wi-Fi"
+                        : lanIp + ":" + Controlled.lanPort()
+                                + " · " + lanClient));
+        card.addView(divider());
+        card.addView(statusRow("流量远程",
+                control.relayOnline,
+                control.relayOnline
+                        ? (control.relayViewers > 0
+                                ? "中继观看中 " + control.relayViewers
+                                        + " 人"
+                                : "中继在线，非局域网可控")
+                        : "中继重连中"));
+        card.addView(divider());
+        card.addView(statusRow("屏幕", screenOn,
+                screenOn ? (screenLocked ? "亮屏 · 锁屏" : "亮屏")
+                        : "熄屏 · 远程可唤醒"));
         if (!paired) {
             card.addView(divider());
             card.addView(pairingRow());
         }
         fetchStatus();
         return card;
+    }
+
+    /** 首页动态环形/液态玻璃球 + 一两行实时状态。 */
+    private View hero(boolean connected) {
+        LinearLayout block = new LinearLayout(this);
+        block.setOrientation(LinearLayout.VERTICAL);
+        block.setGravity(Gravity.CENTER_HORIZONTAL);
+        OrbView orb = new OrbView(this);
+        boolean needsSetup = !paired || !adb.paired;
+        orb.setMode(control.active() ? OrbView.MODE_ACTIVE
+                : connected && !needsSetup
+                        ? OrbView.MODE_CONNECTED
+                        : needsSetup ? OrbView.MODE_SETUP
+                        : OrbView.MODE_OFFLINE);
+        int size = Ui.dp(this, 168);
+        LinearLayout.LayoutParams orbParams =
+                new LinearLayout.LayoutParams(size, size);
+        orbParams.gravity = Gravity.CENTER_HORIZONTAL;
+        block.addView(orb, orbParams);
+        String headline = control.active() ? "正在被控"
+                : !paired ? (tokenExpired ? "配对已失效" : "未配对")
+                : connected ? "已连接 · 待命" : "重连中";
+        TextView title = Ui.title(this, headline);
+        title.setTextSize(19);
+        title.setGravity(Gravity.CENTER);
+        block.addView(title, wrap());
+        int granted = 0;
+        for (boolean permission : permissions) {
+            if (permission) granted++;
+        }
+        String sub = channel + " · 权限 " + granted + "/"
+                + permissions.length
+                + (granting ? " · 正在自动授予…" : "")
+                + (lanIp.isEmpty() ? " · 流量中继"
+                        : " · 局域网 " + lanIp);
+        TextView subView = Ui.sub(this, sub);
+        subView.setTextSize(12);
+        subView.setGravity(Gravity.CENTER);
+        subView.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 12));
+        block.addView(subView, wrap());
+        return block;
+    }
+
+    /** 权限红绿圆点：绿=已开，红=未开，点红直达
+     *  （可自动授且 ADB 已配对时一键授权，否则直达系统页）。 */
+    private View permissionDots() {
+        String[] names = {"通知", "无障碍", "悬浮", "电池",
+                "安装", "设置", "电话", "位置", "相机", "麦克",
+                "通知栏", "自启", "后台", "风控"};
+        int[] targets = {
+                Controlled.PERM_LISTENER,
+                Controlled.PERM_ACCESSIBILITY,
+                Controlled.PERM_OVERLAY,
+                Controlled.PERM_BATTERY,
+                Controlled.PERM_INSTALL,
+                Controlled.PERM_WRITE_SETTINGS,
+                Controlled.PERM_APP_DETAILS,
+                Controlled.PERM_APP_DETAILS,
+                Controlled.PERM_APP_DETAILS,
+                Controlled.PERM_APP_DETAILS,
+                Controlled.PERM_NOTIFICATION,
+                Controlled.PERM_AUTOSTART,
+                Controlled.PERM_BACKGROUND_POPUP,
+                Controlled.PERM_RISK_CONTROL};
+        LinearLayout block = new LinearLayout(this);
+        block.setOrientation(LinearLayout.VERTICAL);
+        block.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 10));
+        for (int rowIndex = 0; rowIndex < 2; rowIndex++) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            for (int col = 0; col < 7; col++) {
+                int i = rowIndex * 7 + col;
+                LinearLayout cell = new LinearLayout(this);
+                cell.setOrientation(LinearLayout.VERTICAL);
+                cell.setGravity(Gravity.CENTER_HORIZONTAL);
+                cell.setPadding(0, Ui.dp(this, 4), 0,
+                        Ui.dp(this, 4));
+                View dot = dot(permissions[i]);
+                LinearLayout.LayoutParams dotParams =
+                        new LinearLayout.LayoutParams(
+                                Ui.dp(this, 11), Ui.dp(this, 11));
+                dotParams.gravity = Gravity.CENTER_HORIZONTAL;
+                cell.addView(dot, dotParams);
+                TextView label = Ui.sub(this, names[i]);
+                label.setTextSize(10);
+                label.setGravity(Gravity.CENTER);
+                label.setPadding(0, Ui.dp(this, 3), 0, 0);
+                cell.addView(label, wrap());
+                final int index = i;
+                final int target = targets[i];
+                cell.setClickable(true);
+                cell.setOnClickListener(v -> {
+                    press(v);
+                    if (permissions[index]) return;
+                    boolean manual = index >= 11;
+                    if (!manual && adb.paired && adb.enabled) {
+                        // ADB 一键授权（含无障碍）。
+                        try {
+                            Controlled.autoGrantPermissions(
+                                    this, this::refresh);
+                        } catch (Throwable ignored) {
+                        }
+                    } else {
+                        try {
+                            Controlled.openPermission(this, target);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    refresh();
+                });
+                row.addView(cell, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            }
+            block.addView(row, wrap());
+        }
+        return block;
+    }
+
+    private View diagnosticsCard() {
+        LinearLayout card = card();
+        LinearLayout row = row();
+        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
+        TextView name = Ui.title(this, "诊断");
+        name.setTextSize(15);
+        row.addView(name, weight());
+        TextView state = Ui.sub(this,
+                diagExpanded ? "收起" : "通道/唤醒/权限/码率");
+        state.setTextSize(12);
+        row.addView(state);
+        card.addView(row);
+        card.setClickable(true);
+        card.setOnClickListener(v -> {
+            press(v);
+            diagExpanded = !diagExpanded;
+            rebuild();
+        });
+        if (diagExpanded) {
+            String text;
+            try {
+                text = Controlled.diagnosticsText(this);
+            } catch (Throwable e) {
+                text = "诊断读取失败";
+            }
+            TextView body = Ui.sub(this, text);
+            body.setTextSize(12);
+            body.setLineSpacing(0, 1.25f);
+            body.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 8));
+            card.addView(body);
+            TextView copy = button("复制诊断", false);
+            copy.setOnClickListener(v -> {
+                press(v);
+                try {
+                    android.content.ClipboardManager clipboard =
+                            (android.content.ClipboardManager)
+                                    getSystemService(
+                                            CLIPBOARD_SERVICE);
+                    clipboard.setPrimaryClip(
+                            android.content.ClipData
+                                    .newPlainText("YANG 诊断", text));
+                } catch (Throwable ignored) {
+                }
+            });
+            card.addView(copy, wrap());
+        }
+        return card;
+    }
+
+    private void press(View view) {
+        view.animate().scaleX(0.96f).scaleY(0.96f)
+                .setDuration(90).withEndAction(() -> view.animate()
+                        .scaleX(1f).scaleY(1f)
+                        .setDuration(140).start()).start();
     }
 
     /** 推送模式 (read-only): 自动 / 仅软件 / 仅 Bark as set on
@@ -859,10 +1088,40 @@ public class MainActivity extends Activity {
             });
             buttons.addView(repair, buttonParams(true));
         }
+        if (adb.paired) {
+            TextView grant = button(granting
+                    ? "正在一键授权…" : "一键授权全部权限", false);
+            grant.setClickable(!granting);
+            grant.setOnClickListener(v -> {
+                press(v);
+                try {
+                    Controlled.autoGrantPermissions(
+                            this, this::refresh);
+                } catch (Throwable ignored) {
+                }
+                refresh();
+            });
+            buttons.addView(grant, buttonParams(
+                    buttons.getChildCount() > 0));
+        }
         if (buttons.getChildCount() > 0) {
             LinearLayout.LayoutParams params = wrap();
             params.topMargin = Ui.dp(this, 10);
             card.addView(buttons, params);
+        }
+        if (!adb.paired) {
+            TextView steps = Ui.sub(this,
+                    "① 打开无线调试  ② 点使用配对码配对  "
+                            + "③ 输入 6 位码，之后无障碍等权限自动授予");
+            steps.setTextSize(11);
+            steps.setPadding(Ui.dp(this, 2), Ui.dp(this, 8), 0, 0);
+            card.addView(steps);
+        }
+        if (!grantSummary.isEmpty()) {
+            TextView summary = Ui.sub(this, grantSummary);
+            summary.setTextSize(11);
+            summary.setPadding(Ui.dp(this, 2), Ui.dp(this, 6), 0, 0);
+            card.addView(summary);
         }
         return card;
     }
@@ -908,6 +1167,16 @@ public class MainActivity extends Activity {
             public void onTextChanged(CharSequence s, int start,
                                       int before, int count) {
                 typedCode = s.toString();
+                if (typedCode.replaceAll("[^0-9]", "")
+                        .length() == 6) {
+                    // 输满 6 位自动配对，不用再点按钮。
+                    input.post(() -> {
+                        View pairButton = (View) input.getTag();
+                        if (pairButton != null) {
+                            pairButton.performClick();
+                        }
+                    });
+                }
             }
 
             @Override
@@ -948,7 +1217,25 @@ public class MainActivity extends Activity {
             }
             refresh();
         });
+        input.setTag(pair);
         row.addView(pair, pairParams);
+        input.post(() -> {
+            input.requestFocus();
+            try {
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod
+                                .InputMethodManager)
+                                getSystemService(
+                                        INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.showSoftInput(input,
+                            android.view.inputmethod
+                                    .InputMethodManager
+                                    .SHOW_IMPLICIT);
+                }
+            } catch (Throwable ignored) {
+            }
+        });
         LinearLayout.LayoutParams rowParams = wrap();
         rowParams.topMargin = Ui.dp(this, 10);
         block.addView(row, rowParams);
@@ -1077,11 +1364,9 @@ public class MainActivity extends Activity {
         GradientDrawable shape = new GradientDrawable();
         shape.setShape(GradientDrawable.OVAL);
         if (on) {
-            shape.setColor(Ui.accent(this));
+            shape.setColor(0xFF2FBF71);
         } else {
-            shape.setColor(0x00000000);
-            shape.setStroke(Math.max(1, Ui.dp(this, 1)),
-                    Ui.withAlpha(Ui.muted(this), 0x99));
+            shape.setColor(0xFFE5484D);
         }
         dot.setBackground(shape);
         return dot;

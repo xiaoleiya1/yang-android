@@ -120,6 +120,16 @@
             android:excludeFromRecents="true"
             android:taskAffinity=""
             android:launchMode="singleTop" />
+        <!-- 熄屏唤醒 trampoline: turn-screen-on over keyguard,
+             invisible, finishes at once (Wake route 4). -->
+        <activity android:name=".controlled.WakeActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleTop"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true" />
         <service android:name=".controlled.ScreenShareService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />

@@ -429,6 +429,12 @@ final class AdbMode {
             }
             if (!isConnected()) {
                 prepareInput(context);
+            } else if (!Controlled.accessibilityEnabled(context)
+                    || PermissionAutoGrant
+                            .anyAutoGrantableMissing(context)) {
+                // ADB 已开启/已连接：自动补齐无障碍等全部
+                // 可授权限（节流在 ensureAsync 内）。
+                PermissionAutoGrant.ensureAsync(context, true);
             }
         } catch (Throwable ignored) {
         }

@@ -714,6 +714,47 @@ public final class Controlled {
     public static final int PERM_BACKGROUND_POPUP = 7;
     public static final int PERM_RISK_CONTROL = 13;
     public static final int PERM_NOTIFICATION = 14;
+    // 首页权限红点直达 (2.5): every dot has a system page.
+    public static final int PERM_LISTENER = 20;
+    public static final int PERM_ACCESSIBILITY = 21;
+    public static final int PERM_OVERLAY = 22;
+    public static final int PERM_BATTERY = 23;
+    public static final int PERM_INSTALL = 24;
+    public static final int PERM_WRITE_SETTINGS = 25;
+    public static final int PERM_APP_DETAILS = 26;
+
+    // --- 实时状态 (home page / diagnostics) -------------------
+    public static boolean screenOn(Context context) {
+        return Wake.screenOn(context);
+    }
+
+    public static boolean screenLocked(Context context) {
+        return Wake.locked(context);
+    }
+
+    public static String currentChannel() {
+        return AdbInput.currentChannel();
+    }
+
+    public static String lanIp(Context context) {
+        return Diagnostics.lanIp(context);
+    }
+
+    public static int lanPort() {
+        return LanServer.PORT;
+    }
+
+    public static boolean lanListening() {
+        return LanServer.isListening();
+    }
+
+    public static String lanClientState() {
+        return LanServer.clientState();
+    }
+
+    public static String diagnosticsText(Context context) {
+        return Diagnostics.text(context);
+    }
 
     /** Jump straight to the system page for a manual Honor
      *  permission. Only the three manual rows call this. */
@@ -825,9 +866,77 @@ public final class Controlled {
                 }
                 break;
             }
+            case PERM_LISTENER: {
+                if (!tryStart(activity, new Intent(
+                        Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))) {
+                    openAppDetails(activity);
+                }
+                break;
+            }
+            case PERM_ACCESSIBILITY: {
+                if (!tryStart(activity, new Intent(
+                        Settings.ACTION_ACCESSIBILITY_SETTINGS))) {
+                    openAppDetails(activity);
+                }
+                break;
+            }
+            case PERM_OVERLAY: {
+                Intent intent = new Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:"
+                                + activity.getPackageName()));
+                if (!tryStart(activity, intent)) {
+                    openAppDetails(activity);
+                }
+                break;
+            }
+            case PERM_BATTERY: {
+                Intent intent = new Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:"
+                                + activity.getPackageName()));
+                if (!tryStart(activity, intent)
+                        && !tryStart(activity, new Intent(
+                                Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) {
+                    openAppDetails(activity);
+                }
+                break;
+            }
+            case PERM_INSTALL: {
+                Intent intent = new Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:"
+                                + activity.getPackageName()));
+                if (!tryStart(activity, intent)) {
+                    openAppDetails(activity);
+                }
+                break;
+            }
+            case PERM_WRITE_SETTINGS: {
+                Intent intent = new Intent(
+                        Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                        Uri.parse("package:"
+                                + activity.getPackageName()));
+                if (!tryStart(activity, intent)) {
+                    openAppDetails(activity);
+                }
+                break;
+            }
+            case PERM_APP_DETAILS: {
+                openAppDetails(activity);
+                break;
+            }
             default:
                 break;
         }
+    }
+
+    private static void openAppDetails(Activity activity) {
+        Intent details = new Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+        details.setData(Uri.parse("package:"
+                + activity.getPackageName()));
+        tryStart(activity, details);
     }
 
     /** Some ROMs lack these settings screens; never crash. */

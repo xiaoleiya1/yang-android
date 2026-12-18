@@ -51,6 +51,18 @@ public class ScreenShareService extends Service {
     // biggest slice of perceived LAN latency.
     private static final long FRAME_INTERVAL_MS = 100;
     private static final long LAN_FRAME_INTERVAL_MS = 50;
+    // 自适应码率 (2.5): quality + interval move with encode
+    // time, stale-frame drops and frame size. LAN starts
+    // faster/sharper; relay protects the uplink. Bounds keep
+    // text readable at the low end and latency low at top.
+    private volatile int jpegQuality = 42;
+    private volatile long adaptiveIntervalMs = FRAME_INTERVAL_MS;
+    private volatile long encodeMs;
+    private volatile long framesSent;
+    private volatile long framesDroppedStale;
+    private volatile int lastFrameBytes;
+    private long lastAdaptAt;
+    private long lastDroppedSeen;
 
     /** True while capturing. */
     static volatile boolean running;
@@ -130,6 +142,11 @@ public class ScreenShareService extends Service {
         // clean up and answer the waiting viewer with an error:
         // an uncaught throw crashed the process, and a half-set
         // `running` stranded every later share.
+        // 熄屏唤醒已由 consent/Wake 完成；会话期间保持亮屏。
+        Wake.hold(this, 600000);
+        adaptiveIntervalMs = LanServer.isWatching()
+                ? LAN_FRAME_INTERVAL_MS : FRAME_INTERVAL_MS;
+        jpegQuality = LanServer.isWatching() ? 50 : 42;
         try {
             // Foreground first (mediaProjection type), then obtain
             // the projection: Android 14 enforces this order.
@@ -244,9 +261,62 @@ public class ScreenShareService extends Service {
         }
     }
 
+    static org.json.JSONObject statsJson() {
+        org.json.JSONObject out = new org.json.JSONObject();
+        ScreenShareService service = instance;
+        try {
+            out.put("running", running);
+            if (service != null) {
+                out.put("width", service.captureWidth);
+                out.put("height", service.captureHeight);
+                out.put("quality", service.jpegQuality);
+                out.put("interval_ms", service.adaptiveIntervalMs);
+                out.put("encode_ms", service.encodeMs);
+                out.put("frames", service.framesSent);
+                out.put("dropped", ShareLink.droppedBinary
+                        + LanServer.droppedFrames);
+                out.put("last_frame_bytes",
+                        service.lastFrameBytes);
+                out.put("lan", LanServer.isWatching());
+                out.put("channel", AdbInput.currentChannel());
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    /** One adaptation step (at most every 2s): drops or slow
+     *  encode -> smaller/slower frames; clean run -> sharper/
+     *  faster, up to the path's ceiling. */
+    private void adapt(long jpegBytes) {
+        long now = SystemClock.uptimeMillis();
+        if (now - lastAdaptAt < 2000) return;
+        lastAdaptAt = now;
+        long dropped = ShareLink.droppedBinary
+                + LanServer.droppedFrames;
+        long droppedDelta = dropped - lastDroppedSeen;
+        lastDroppedSeen = dropped;
+        boolean lan = LanServer.isWatching();
+        long minInterval = lan ? 40 : 70;
+        long maxInterval = lan ? 140 : 220;
+        if (droppedDelta >= 2 || encodeMs > 70
+                || jpegBytes > 110 * 1024) {
+            jpegQuality = Math.max(26, jpegQuality - 6);
+            adaptiveIntervalMs = Math.min(maxInterval,
+                    adaptiveIntervalMs + 25);
+        } else if (droppedDelta == 0 && encodeMs < 38
+                && jpegBytes < 70 * 1024) {
+            jpegQuality = Math.min(lan ? 62 : 54,
+                    jpegQuality + 3);
+            adaptiveIntervalMs = Math.max(minInterval,
+                    adaptiveIntervalMs - 10);
+        }
+        // Keep the display bright for the whole session.
+        Wake.hold(this, 600000);
+    }
+
     private void onImage(ImageReader reader) {
-        long interval = LanServer.isWatching()
-                ? LAN_FRAME_INTERVAL_MS : FRAME_INTERVAL_MS;
+        long interval = adaptiveIntervalMs;
         long wait = interval
                 - (SystemClock.uptimeMillis() - lastFrameAt);
         if (wait > 0) {
@@ -273,12 +343,17 @@ public class ScreenShareService extends Service {
             image = reader.acquireLatestImage();
             if (image == null) return;
             lastFrameAt = SystemClock.uptimeMillis();
+            long encodeStart = SystemClock.uptimeMillis();
             byte[] jpeg = toJpeg(image);
+            encodeMs = SystemClock.uptimeMillis() - encodeStart;
             if (jpeg == null) return;
+            lastFrameBytes = jpeg.length;
+            adapt(jpeg.length);
             int hash = Arrays.hashCode(jpeg);
             if (hash == lastFrameHash) return; // identical frame
             lastFrameHash = hash;
             latestFrame = jpeg;
+            framesSent++;
             if (ShareLink.hasViewer()) ShareLink.sendBinary(jpeg);
         } catch (Throwable ignored) {
             // A dropped frame is fine; the next one is an interval
@@ -326,7 +401,7 @@ public class ScreenShareService extends Service {
         // Presized: the default 32-byte stream recopies the JPEG
         // several times as it grows.
         ByteArrayOutputStream out = new ByteArrayOutputStream(48 * 1024);
-        if (!cropped.compress(Bitmap.CompressFormat.JPEG, 40, out)
+        if (!cropped.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
                 || out.size() == 0) {
             return null;
         }

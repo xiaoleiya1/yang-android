@@ -6,8 +6,8 @@ android {
         applicationId 'com.yang.controller'
         minSdk 26
         targetSdk 34
-        versionCode 204
-        versionName '2.4'
+        versionCode 500
+        versionName '5.0'
     }
     // Pinned signing: CI passes YANG_KEYSTORE_PATH (restored from
     // the repo secret). Explicit config because relying on

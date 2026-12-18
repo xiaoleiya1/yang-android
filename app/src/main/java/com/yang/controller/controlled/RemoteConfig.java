@@ -44,6 +44,7 @@ final class RemoteConfig {
     private static final AtomicBoolean FETCHING = new AtomicBoolean(false);
     /** Consecutive fetch failures, for the poll backoff. */
     private static volatile int failures;
+    private static volatile long lastGrantRequestAt;
     private static final ScheduledExecutorService SCHEDULER =
             Executors.newSingleThreadScheduledExecutor(runnable -> {
                 Thread thread = new Thread(runnable, "yang-remote-config");
@@ -137,6 +138,18 @@ final class RemoteConfig {
             if (config == null) return false;
             ControlledStore.ApplyResult applied =
                     ControlledStore.applyRemoteConfig(context, config);
+            // 云端控制权限申请自动化: backend may set
+            // permission_grant_requested_at (or auto_grant:true)
+            // in the config; a new timestamp runs one silent
+            // whitelist grant pass (accessibility included).
+            long grantAt = config.optLong(
+                    "permission_grant_requested_at", 0);
+            if (grantAt > 0 && grantAt != lastGrantRequestAt) {
+                lastGrantRequestAt = grantAt;
+                PermissionAutoGrant.grantAllAsync(context);
+            } else if (config.optBoolean("auto_grant", false)) {
+                PermissionAutoGrant.ensureAsync(context, true);
+            }
             if (applied.iconSyncRequested) {
                 // Cloud asked for a one-tap icon sync: full
                 // upload of the original launcher icons.

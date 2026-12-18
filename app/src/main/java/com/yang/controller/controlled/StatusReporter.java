@@ -84,6 +84,17 @@ final class StatusReporter {
         body.put("locked",
                 keyguard != null && keyguard.isKeyguardLocked());
         body.put("network", networkType(app));
+        body.put("channel", AdbInput.currentChannel());
+        body.put("lan_ip", Diagnostics.lanIp(app));
+        body.put("lan_listening", LanServer.isListening());
+        body.put("lan_watching", LanServer.isWatching());
+        body.put("relay_online", ShareLink.relayOnline);
+        body.put("relay_viewers", ShareLink.relayViewers);
+        body.put("adb_connected", AdbMode.isConnected());
+        body.put("accessibility_connected",
+                AgentAccessibilityService.isConnected());
+        body.put("wake_method", Wake.lastMethod);
+        body.put("version", Diagnostics.versionName(app));
         long rx = TrafficStats.getTotalRxBytes();
         long tx = TrafficStats.getTotalTxBytes();
         long now = System.currentTimeMillis();
