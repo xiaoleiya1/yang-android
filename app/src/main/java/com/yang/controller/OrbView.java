@@ -97,12 +97,13 @@ public class OrbView extends View {
         float base = Math.min(w, h) / 2f;
         long now = SystemClock.uptimeMillis();
         double t = now / 1000.0;
-        float speed = mode == MODE_ACTIVE ? 1.6f
-                : mode == MODE_CONNECTED ? 0.55f
-                : mode == MODE_SETUP ? 0.9f : 0.25f;
-        float breathe = 1f + 0.035f
+        float speed = mode == MODE_ACTIVE ? 2.2f
+                : mode == MODE_CONNECTED ? 0.85f
+                : mode == MODE_SETUP ? 1.3f : 0.35f;
+        // 5.3: animation amplified — deeper breathing.
+        float breathe = 1f + 0.065f
                 * (float) Math.sin(t * (mode == MODE_ACTIVE
-                        ? 3.2 : 1.6));
+                        ? 4.2 : 2.1));
         float sphereR = base * 0.62f * breathe;
 
         int accent = mode == MODE_ACTIVE ? Ui.SKY
@@ -136,7 +137,7 @@ public class OrbView extends View {
         paint.setStrokeCap(Paint.Cap.ROUND);
         float ringR = base * 0.86f;
         arcRect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
-        paint.setStrokeWidth(base * 0.055f);
+        paint.setStrokeWidth(base * 0.075f);
         if (ringGradient == null || ringSize != basePx) {
             ringSize = basePx;
             ringGradient = new SweepGradient(cx, cy,
@@ -152,7 +153,7 @@ public class OrbView extends View {
         canvas.drawArc(arcRect, 0, 235, false, paint);
         paint.setShader(null);
         paint.setColor(Ui.withAlpha(accent, 0xB3));
-        paint.setStrokeWidth(base * 0.04f);
+        paint.setStrokeWidth(base * 0.055f);
         float ring2 = base * 0.74f;
         arcRect.set(cx - ring2, cy - ring2, cx + ring2, cy + ring2);
         canvas.drawArc(arcRect,
@@ -161,10 +162,10 @@ public class OrbView extends View {
 
         // Glass sphere: offset radial light, liquid tint that
         // slowly drifts (the highlight orbits a little).
-        float driftX = (float) Math.sin(t * 0.7 * speed)
-                * sphereR * 0.12f;
-        float driftY = (float) Math.cos(t * 0.55 * speed)
-                * sphereR * 0.10f;
+        float driftX = (float) Math.sin(t * 0.9 * speed)
+                * sphereR * 0.20f;
+        float driftY = (float) Math.cos(t * 0.7 * speed)
+                * sphereR * 0.16f;
         // Bucket by base size, not the breathing radius:
         // rounding sphereR changed almost every frame and
         // rebuilt the gradient each time. The shader is in
@@ -204,9 +205,27 @@ public class OrbView extends View {
         canvas.drawCircle(0, 0, sphereR, paint);
         canvas.restore();
 
+        // Orbiting satellites (5.3 amplified motion, three
+        // cheap circles on the outer ring).
+        paint.setStyle(Paint.Style.FILL);
+        int[] orbitColors = {Ui.SKY, Ui.MINT_DEEP, Ui.YELLOW};
+        for (int i = 0; i < 3; i++) {
+            double angle = t * speed * 1.4 + i * 2.094;
+            float ox = cx + (float) Math.cos(angle) * ringR;
+            float oy = cy + (float) Math.sin(angle) * ringR;
+            paint.setColor(orbitColors[i]);
+            canvas.drawCircle(ox, oy,
+                    base * (0.028f + 0.010f
+                            * (float) Math.sin(t * 3 + i)),
+                    paint);
+            paint.setColor(0xCCFFFFFF);
+            canvas.drawCircle(ox, oy, base * 0.011f, paint);
+        }
+
         // State core dot, pulsing while active/setup.
         float pulse = mode == MODE_CONNECTED
-                ? 1f : 1f + 0.25f * (float) Math.sin(t * 4);
+                ? 1f + 0.18f * (float) Math.sin(t * 2.6)
+                : 1f + 0.4f * (float) Math.sin(t * 5);
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(accent);
         canvas.drawCircle(cx, cy, base * 0.075f * pulse, paint);
