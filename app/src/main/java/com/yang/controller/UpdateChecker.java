@@ -2,6 +2,10 @@ package com.yang.controller;
 
 import android.app.Activity;
 import android.app.DownloadManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -58,6 +62,8 @@ public final class UpdateChecker {
     private static final String BASE = "https://113.44.75.227";
     private static final String UPDATE_FILE = "yang-update.apk";
     private static final long AUTO_COOLDOWN_MS = 6 * 60 * 60 * 1000L;
+    private static final long PERIODIC_MS = 6 * 60 * 60 * 1000L;
+    private static final int UPDATE_NOTIFICATION_ID = 4402;
     private static final long MIN_APK_BYTES = 100 * 1024L;
     private static final long MAX_APK_BYTES = 200 * 1024 * 1024L;
 
@@ -117,6 +123,106 @@ public final class UpdateChecker {
     /** True when auto-update tried and failed (see field). */
     public static boolean autoUpdateFailed() {
         return autoUpdateFailed && hasUpdate() && !updating;
+    }
+
+    /**
+     * Periodic background check (called ~1/min from the standby
+     * health tick, throttled to PERIODIC_MS via prefs so it
+     * survives process death): when a newer version appears,
+     * push a system notification and start the silent ADB
+     * auto-update; tapping the notification opens YANG where
+     * the version row can finish a manual update.
+     */
+    public static void checkPeriodic(Context context) {
+        if (context == null || checking || updating) return;
+        Context app = context.getApplicationContext();
+        SharedPreferences prefs = updatePrefs(app);
+        long now = System.currentTimeMillis();
+        if (now - prefs.getLong("periodic_checked_at", 0) < PERIODIC_MS) {
+            return;
+        }
+        prefs.edit().putLong("periodic_checked_at", now).apply();
+        checking = true;
+        new Thread(() -> {
+            JSONObject result = null;
+            try {
+                HttpURLConnection conn = (HttpURLConnection)
+                        new URL(BASE + "/api/update/android-controller")
+                                .openConnection();
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(8000);
+                try (InputStream in = conn.getInputStream()) {
+                    result = new JSONObject(new String(in.readAllBytes(),
+                            java.nio.charset.StandardCharsets.UTF_8));
+                }
+            } catch (Exception ignored) {
+            }
+            checking = false;
+            if (result == null) return;
+            String latest = result.optString("version");
+            String url = result.optString("url");
+            if (latest.isEmpty() || url.isEmpty()
+                    || compareVersions(latest, versionName(app)) <= 0) {
+                latestAvailable = "";
+                latestUrl = "";
+                return;
+            }
+            latestAvailable = latest;
+            latestUrl = url;
+            statusText = "有新版本 " + latest + " · 点按更新";
+            notifyUpdate(app, latest);
+            // Silent install when ADB is available (cooldown in
+            // tryAutoUpdateContext prevents re-download loops).
+            tryAutoUpdateContext(app, latest, url);
+        }, "yang-periodic-update").start();
+    }
+
+    private static void notifyUpdate(Context app, String latest) {
+        try {
+            NotificationManager manager = (NotificationManager)
+                    app.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+            if (Build.VERSION.SDK_INT >= 26) {
+                manager.createNotificationChannel(new NotificationChannel(
+                        "yang_update", "YANG 更新",
+                        NotificationManager.IMPORTANCE_DEFAULT));
+            }
+            Intent open = new Intent(app, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                            | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent pending = PendingIntent.getActivity(app, 4402,
+                    open, PendingIntent.FLAG_UPDATE_CURRENT
+                            | PendingIntent.FLAG_IMMUTABLE);
+            Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+                    ? new Notification.Builder(app, "yang_update")
+                    : new Notification.Builder(app);
+            manager.notify(UPDATE_NOTIFICATION_ID, builder
+                    .setSmallIcon(R.drawable.ic_stat_yang)
+                    .setContentTitle("YANG 有新版本 " + latest)
+                    .setContentText("点按打开 YANG 更新")
+                    .setContentIntent(pending)
+                    .setAutoCancel(true)
+                    .build());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean tryAutoUpdateContext(Context app,
+            String latest, String url) {
+        if (updating || !url.startsWith(BASE + "/")) return false;
+        SharedPreferences prefs = updatePrefs(app);
+        if (latest.equals(prefs.getString("attempted_version", ""))
+                && System.currentTimeMillis()
+                        - prefs.getLong("attempted_at", 0)
+                        < AUTO_COOLDOWN_MS) {
+            return false;
+        }
+        updating = true;
+        autoUpdateFailed = false;
+        statusText = "正在更新到 " + latest + "…";
+        new Thread(() -> autoUpdate(app, null, latest, url, true),
+                "yang-auto-update").start();
+        return true;
     }
 
     /**

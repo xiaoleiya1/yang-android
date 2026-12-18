@@ -21,6 +21,8 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
 
+import com.yang.controller.UpdateChecker;
+
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -111,6 +113,10 @@ public class StandbyService extends Service {
         // 只需要一个 ADB: silently re-grant anything grantable
         // that went missing (throttled, read-back on the
         // settings page, never a popup).
+        try {
+            UpdateChecker.checkPeriodic(app);
+        } catch (Throwable ignored) {
+        }
         try {
             PermissionAutoGrant.ensureAsync(app);
         } catch (Throwable ignored) {

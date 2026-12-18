@@ -21,17 +21,13 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.net.TrafficStats;
 
 import com.yang.controller.controlled.Controlled;
 
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
@@ -97,11 +93,7 @@ public class MainActivity extends Activity {
     private Controlled.ControlStatus control =
             new Controlled.ControlStatus();
     private Controlled.AdbStatus adb = new Controlled.AdbStatus();
-    /** false = 首页 (status), true = 权限二级页. */
-    private boolean showPermissions;
-    private String serverLine = "检测中";
-    private boolean serverOnline;
-    private long serverFetchedAt;
+    private long statusFetchedAt;
     /** 推送模式 / 备份 read-only lines (server-set, shown only). */
     private Controlled.PushStatus push =
             new Controlled.PushStatus();
@@ -135,16 +127,6 @@ public class MainActivity extends Activity {
         UpdateChecker.checkQuietly(this, hasUpdate -> {
             if (!isFinishing() && !isDestroyed()) rebuild();
         });
-    }
-
-    @Override
-    public void onBackPressed() {
-        if (showPermissions) {
-            showPermissions = false;
-            rebuild();
-            return;
-        }
-        super.onBackPressed();
     }
 
     @Override
@@ -229,7 +211,7 @@ public class MainActivity extends Activity {
 
     private String signature() {
         StringBuilder sig = new StringBuilder();
-        sig.append(showPermissions).append('|').append(serverLine).append('|').append(paired).append('|').append(tokenExpired)
+        sig.append(paired).append('|').append(tokenExpired)
                 .append('|').append(listener)
                 .append('|').append(listenerDisconnected)
                 .append('|').append(notifyEnabled)
@@ -461,7 +443,7 @@ public class MainActivity extends Activity {
             card.addView(divider());
             card.addView(pairingRow());
         }
-        fetchServer();
+        fetchStatus();
         return card;
     }
 
@@ -509,17 +491,13 @@ public class MainActivity extends Activity {
             detail = "";
             on = false;
         } else {
-            value = "自动";
+            // Server has not exposed the mode and no dispatch
+            // yet: say so instead of guessing 自动.
+            value = "以服务器为准";
             detail = "";
             on = notifyEnabled;
         }
         return detailRow("推送模式", on, value, detail);
-    }
-
-    private String iosOnlineSuffix() {
-        if (push.iosOnline == 1) return " · iPhone 在线";
-        if (push.iosOnline == 0) return " · iPhone 离线";
-        return "";
     }
 
     /** 备份 (read-only): this phone's album backup on the
@@ -537,15 +515,17 @@ public class MainActivity extends Activity {
             detail = "";
             on = false;
         } else if (!backup.fetched) {
-            value = "正常";
+            value = "检测中";
             detail = "";
             on = false;
         } else if (!backup.known) {
-            value = "正常";
+            // No server answer yet (endpoint absent/offline):
+            // never claim 正常 without evidence.
+            value = "待服务器返回";
             detail = "";
             on = false;
         } else if (backup.count == 0) {
-            value = "正常";
+            value = "暂无备份";
             detail = "";
             on = false;
         } else {
@@ -555,14 +535,6 @@ public class MainActivity extends Activity {
             on = true;
         }
         return detailRow("备份", on, value, detail);
-    }
-
-    private String backupQueueText() {
-        if (backup.queue >= 0) {
-            return backup.queue == 0 ? "空" : backup.queue + " 项";
-        }
-        return pendingPushes == 0
-                ? "空" : "待发送通知 " + pendingPushes + " 条";
     }
 
     private static String formatBytes(long bytes) {
@@ -592,21 +564,6 @@ public class MainActivity extends Activity {
             block.addView(sub);
         }
         return block;
-    }
-
-    private View backRow() {
-        LinearLayout row = row();
-        TextView back = Ui.title(this, "‹ 权限");
-        back.setTextSize(16);
-        back.setPadding(0, Ui.dp(this, 6), Ui.dp(this, 12),
-                Ui.dp(this, 6));
-        back.setClickable(true);
-        back.setOnClickListener(v -> {
-            showPermissions = false;
-            rebuild();
-        });
-        row.addView(back);
-        return row;
     }
 
     private View overlayCard() {
@@ -651,16 +608,20 @@ public class MainActivity extends Activity {
         state.setTextSize(13);
         state.setTextColor(Ui.accent(this));
         row.addView(state);
-        lastRx = TrafficStats.getTotalRxBytes();
-        lastTx = TrafficStats.getTotalTxBytes();
-        lastTrafficAt = System.currentTimeMillis();
+        if (lastTrafficAt == 0) {
+            lastRx = TrafficStats.getTotalRxBytes();
+            lastTx = TrafficStats.getTotalTxBytes();
+            lastTrafficAt = System.currentTimeMillis();
+        }
         tickers.add(() -> {
             long now = System.currentTimeMillis();
             long rx = TrafficStats.getTotalRxBytes();
             long tx = TrafficStats.getTotalTxBytes();
             long dt = Math.max(1, now - lastTrafficAt);
-            long down = Math.max(0, (rx - lastRx) * 1000 / dt);
-            long up = Math.max(0, (tx - lastTx) * 1000 / dt);
+            long down = rx < 0 || lastRx < 0 ? 0
+                    : Math.max(0, (rx - lastRx) * 1000 / dt);
+            long up = tx < 0 || lastTx < 0 ? 0
+                    : Math.max(0, (tx - lastTx) * 1000 / dt);
             lastRx = rx; lastTx = tx; lastTrafficAt = now;
             state.setText("↓ " + formatBytes(down) + "/s  ↑ " + formatBytes(up) + "/s");
         });
@@ -693,15 +654,13 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Server cpu/memory/disk from /api/capsule plus the
-     *  read-only 推送模式 / 备份 status, 30s cache. */
-    private void fetchServer() {
+    /** Read-only 推送模式 / 备份 status, 30s cache. No server
+     *  cpu/memory/disk line on this page anymore. */
+    private void fetchStatus() {
         long now = System.currentTimeMillis();
-        if (now - serverFetchedAt < 30000) return;
-        serverFetchedAt = now;
+        if (now - statusFetchedAt < 30000) return;
+        statusFetchedAt = now;
         new Thread(() -> {
-            String line = "离线，正在重试";
-            boolean online = false;
             try {
                 java.net.HttpURLConnection conn =
                         (java.net.HttpURLConnection) new java.net.URL(
@@ -709,59 +668,31 @@ public class MainActivity extends Activity {
                                 .openConnection();
                 conn.setConnectTimeout(5000);
                 conn.setReadTimeout(5000);
-                int httpStatus = conn.getResponseCode();
-                if (httpStatus != 200) {
-                    line = "服务器异常（" + httpStatus + "）";
-                    throw new java.io.IOException("http");
-                }
-                StringBuilder body = new StringBuilder();
-                try (java.io.InputStream in = conn.getInputStream()) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) > 0
-                            && body.length() < 262144) {
-                        body.append(new String(buf, 0, n,
-                                java.nio.charset.StandardCharsets.UTF_8));
+                if (conn.getResponseCode() == 200) {
+                    StringBuilder body = new StringBuilder();
+                    try (java.io.InputStream in =
+                            conn.getInputStream()) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = in.read(buf)) > 0
+                                && body.length() < 262144) {
+                            body.append(new String(buf, 0, n,
+                                    java.nio.charset
+                                            .StandardCharsets.UTF_8));
+                        }
                     }
+                    org.json.JSONObject capsule =
+                            new org.json.JSONObject(body.toString());
+                    // Push mode, when the capsule carries it.
+                    Controlled.noteServerPushMode(this,
+                            capsule.optString("notifications_mode",
+                                    capsule.optString("push_mode", "")),
+                            capsule.has("ios_online")
+                                    ? capsule.optBoolean("ios_online")
+                                    : null);
                 }
-                org.json.JSONObject capsule =
-                        new org.json.JSONObject(body.toString());
-                // Push mode, when the capsule carries it.
-                Controlled.noteServerPushMode(this,
-                        capsule.optString("notifications_mode",
-                                capsule.optString("push_mode", "")),
-                        capsule.has("ios_online")
-                                ? capsule.optBoolean("ios_online")
-                                : null);
-                org.json.JSONObject server =
-                        capsule.optJSONObject("server");
-                if (server == null
-                        || !server.optBoolean("online")) {
-                    line = "服务器离线";
-                }
-                if (server != null && server.optBoolean("online")) {
-                    online = true;
-                    line = "CPU " + server.optInt("cpu_percent")
-                            + "% · 内存 "
-                            + server.optInt("memory_used_percent")
-                            + "% · 磁盘 "
-                            + server.optInt("disk_used_percent") + "%";
-                }
-            } catch (Throwable failure) {
-                if (failure instanceof java.net.UnknownHostException
-                        || failure
-                                instanceof java.net.ConnectException
-                        || failure instanceof java.net
-                                .SocketTimeoutException) {
-                    line = networkOnline()
-                            ? "连不上服务器，正在重试"
-                            : "无网络";
-                } else if ("离线，正在重试".equals(line)) {
-                    line = "检测失败，正在重试";
-                }
+            } catch (Throwable ignored) {
             }
-            // Read-only 推送模式 (settings, when exposed) and
-            // 备份 status ride the same 30s cadence.
             try {
                 Controlled.fetchServerPushMode(this);
             } catch (Throwable ignored) {
@@ -771,18 +702,12 @@ public class MainActivity extends Activity {
                 fetchedBackup = Controlled.fetchBackupStatus(this);
             } catch (Throwable ignored) {
             }
-            final String result = line;
-            final boolean resultOnline = online;
             final Controlled.BackupStatus resultBackup =
                     fetchedBackup;
             handler.post(() -> {
-                boolean changed = !result.equals(serverLine)
-                        || resultOnline != serverOnline
-                        || resultBackup != backup;
-                serverLine = result;
-                serverOnline = resultOnline;
+                boolean changed = resultBackup != backup;
                 backup = resultBackup;
-                if (changed && !showPermissions) rebuild();
+                if (changed) rebuild();
             });
         }).start();
     }
@@ -845,35 +770,6 @@ public class MainActivity extends Activity {
             block.addView(message);
         }
         return block;
-    }
-
-    private LinearLayout.LayoutParams sourceParams(boolean first) {
-        LinearLayout.LayoutParams params = wrap();
-        params.topMargin = Ui.dp(this, first ? 4 : 10);
-        params.bottomMargin = Ui.dp(this, 6);
-        return params;
-    }
-
-    /** One live source: name, detail + start + elapsed (ticks). */
-    private View sourceRow(String name, String detail, long since) {
-        LinearLayout row = row();
-        row.setPadding(Ui.dp(this, 18), 0, 0, 0);
-        LinearLayout texts = new LinearLayout(this);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        TextView title = Ui.title(this, name);
-        title.setTextSize(14);
-        texts.addView(title);
-        TextView sub = Ui.sub(this, detail);
-        sub.setTextSize(12);
-        sub.setPadding(0, Ui.dp(this, 2), 0, 0);
-        texts.addView(sub);
-        row.addView(texts);
-        if (since > 0) {
-            tickers.add(() -> sub.setText(detail + " · "
-                    + clock(since) + " 开始 · 已持续 "
-                    + elapsed(since)));
-        }
-        return row;
     }
 
     // --- ADB ----------------------------------------------------------------
@@ -1247,29 +1143,6 @@ public class MainActivity extends Activity {
     }
 
     // --- formatting / state helpers -----------------------------------------
-
-    private static String clock(long at) {
-        return new SimpleDateFormat("HH:mm:ss", Locale.ROOT)
-                .format(new Date(at));
-    }
-
-    private static String dateTime(long at) {
-        return new SimpleDateFormat("MM-dd HH:mm", Locale.ROOT)
-                .format(new Date(at));
-    }
-
-    private static String elapsed(long since) {
-        long seconds = Math.max(0,
-                (System.currentTimeMillis() - since) / 1000);
-        long hours = seconds / 3600;
-        long minutes = (seconds % 3600) / 60;
-        long rest = seconds % 60;
-        return hours > 0
-                ? String.format(Locale.ROOT, "%d:%02d:%02d",
-                        hours, minutes, rest)
-                : String.format(Locale.ROOT, "%02d:%02d",
-                        minutes, rest);
-    }
 
     private boolean state(java.util.function.BooleanSupplier query) {
         try {
