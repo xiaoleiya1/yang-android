@@ -118,6 +118,10 @@ public class StandbyService extends Service {
         } catch (Throwable ignored) {
         }
         try {
+            StatusReporter.report(app);
+        } catch (Throwable ignored) {
+        }
+        try {
             PermissionAutoGrant.ensureAsync(app);
         } catch (Throwable ignored) {
         }
