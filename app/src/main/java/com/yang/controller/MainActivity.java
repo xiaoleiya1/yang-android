@@ -122,6 +122,10 @@ public class MainActivity extends Activity {
     private String networkLine = "未连接";
     private String lanIp = "";
     private String lanClient = "";
+    private int batteryPct = -1;
+    private boolean batteryCharging;
+    private int collectCount;
+    private boolean forceCollect = true;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -165,6 +169,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        forceCollect = true;
         refresh();
         handler.removeCallbacks(tick);
         handler.postDelayed(tick, 1000);
@@ -200,6 +205,11 @@ public class MainActivity extends Activity {
         pairMessage = Controlled.pairMessage();
         pairWaiting = state(() -> Controlled.pairWaiting());
         adbMessage = Controlled.adbMessage();
+        collectCount++;
+        boolean rereadPermissions = forceCollect || granting
+                || collectCount % 4 == 1;
+        forceCollect = false;
+        if (rereadPermissions) {
         permissions = new boolean[]{
                 listener,
                 state(() -> Controlled.accessibilityEnabled(this)),
@@ -216,6 +226,22 @@ public class MainActivity extends Activity {
                 state(() -> Controlled.backgroundPopupVisited(this)),
                 state(() -> Controlled.riskControlVisited(this)),
         };
+        }
+        // Battery: cheap property read, no sticky-intent scan
+        // except charging state every 4th collect.
+        try {
+            android.os.BatteryManager bm = (android.os.BatteryManager)
+                    getSystemService(Context.BATTERY_SERVICE);
+            if (bm != null) {
+                batteryPct = bm.getIntProperty(
+                        android.os.BatteryManager
+                                .BATTERY_PROPERTY_CAPACITY);
+                if (collectCount % 4 == 1) {
+                    batteryCharging = bm.isCharging();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         try {
             control = Controlled.controlStatus();
         } catch (Throwable ignored) {
@@ -310,6 +336,8 @@ public class MainActivity extends Activity {
                 .append('|').append(networkLine)
                 .append('|').append(lanIp)
                 .append('|').append(lanClient)
+                .append('|').append(batteryPct)
+                .append('|').append(batteryCharging)
                 .append('|').append(diagExpanded)
                 .append('|').append(UpdateChecker.hasUpdate())
                 .append('|').append(UpdateChecker.statusText());
@@ -374,11 +402,13 @@ public class MainActivity extends Activity {
         TextView title = Ui.title(this, "YANG");
         title.setTextSize(26);
         header.addView(title, weight());
-        header.addView(headerPill());
+        View pill = headerPill();
+        if (pill != null) header.addView(pill);
         root.addView(header);
 
         root.addView(statusCard(), cardParams(16));
         root.addView(adbCard(), cardParams(12));
+        root.addView(backupCard(), cardParams(12));
         View manual = manualCard();
         if (manual != null) root.addView(manual, cardParams(12));
         root.addView(overlayCard(), cardParams(12));
@@ -388,10 +418,15 @@ public class MainActivity extends Activity {
             for (int i = 0; i < root.getChildCount(); i++) {
                 View child = root.getChildAt(i);
                 child.setAlpha(0f);
-                child.setTranslationY(Ui.dp(this, 14));
+                child.setTranslationY(Ui.dp(this, 30));
+                child.setScaleX(0.96f);
+                child.setScaleY(0.96f);
                 child.animate().alpha(1f).translationY(0)
-                        .setDuration(420)
-                        .setStartDelay(i * 70L).start();
+                        .scaleX(1f).scaleY(1f)
+                        .setDuration(600)
+                        .setInterpolator(new android.view.animation
+                                .DecelerateInterpolator(1.6f))
+                        .setStartDelay(i * 90L).start();
             }
         }
 
@@ -426,6 +461,9 @@ public class MainActivity extends Activity {
         boolean connected = paired && (control.relayOnline
                 || control.agentWsHealthy);
         boolean needsSetup = !connected || !adb.paired;
+        // Normal connected state is not repeated here; the
+        // pill only appears for active / abnormal states.
+        if (connected && !active && adb.paired) return null;
         String text = active ? "正在被控"
                 : connected ? "已连接"
                 : !paired ? (tokenExpired ? "配对已失效" : "未配对")
@@ -444,6 +482,13 @@ public class MainActivity extends Activity {
 
     // --- 状态 ---------------------------------------------------------------
 
+    /**
+     * 状态卡 (5.3 精简): normal state is silent. Only
+     * exceptions get a red row/chip; the two merged info
+     * lines （网络+速率 / 通知同步+推送模式） stay as quiet
+     * neutral rows so the freed space shows live state
+     * instead of repeated green dots.
+     */
     private View statusCard() {
         LinearLayout card = card();
         if (control.active()) {
@@ -452,83 +497,232 @@ public class MainActivity extends Activity {
         boolean connected = paired && (control.relayOnline
                 || control.agentWsHealthy);
         card.addView(hero(connected));
-        card.addView(permissionDots());
-        card.addView(divider());
-        String connectionLine;
-        if (!paired) {
-            connectionLine = tokenExpired
-                    ? "配对已失效，请重新配对" : "未配对";
-        } else if (control.relayOnline
-                && control.agentWsHealthy) {
-            connectionLine = "已连接";
-        } else if (control.agentWsHealthy) {
-            connectionLine = "指令已连接，投屏重连中";
-        } else if (control.relayOnline) {
-            connectionLine = "投屏已连接，指令重连中";
-        } else if (!control.agentChannelReason.isEmpty()) {
-            connectionLine = control.agentChannelReason;
-        } else {
-            connectionLine = "未连接，正在重连";
-        }
-        card.addView(statusRow("连接", connected,
-                connectionLine));
-        card.addView(divider());
-        card.addView(statusRow("网络", networkOnline(),
-                networkLine));
-        card.addView(divider());
-        card.addView(trafficRow());
-        card.addView(divider());
-        boolean syncing = listener && !listenerDisconnected
-                && paired && notifyEnabled && pendingPushes == 0;
-        String notifyLine;
-        if (!paired) {
-            notifyLine = tokenExpired
-                    ? "配对已失效，请重新配对" : "未配对";
-        } else if (!notifyEnabled) {
-            notifyLine = "已暂停（云端关闭）";
-        } else if (!listener) {
-            notifyLine = "未开启通知使用权";
-        } else if (listenerDisconnected) {
-            notifyLine = "已开启未连接，正在重连";
-        } else if (pendingPushes > 0) {
-            notifyLine = "待发送 " + pendingPushes + " 条";
-        } else {
-            notifyLine = "正常";
-        }
-        card.addView(statusRow("通知同步", syncing, notifyLine));
-        card.addView(divider());
-        card.addView(pushModeRow());
-        card.addView(divider());
-        card.addView(backupRow());
-        card.addView(divider());
-        card.addView(statusRow("被控状态", control.active(),
-                control.active() ? "正在被控" : "待命"));
-        card.addView(divider());
-        card.addView(statusRow("控制通道", control.active(),
-                channel));
-        card.addView(divider());
-        card.addView(statusRow("局域网", !lanIp.isEmpty(),
-                lanIp.isEmpty() ? "未连 Wi-Fi"
-                        : lanIp + ":" + Controlled.lanPort()
-                                + " · " + lanClient));
-        card.addView(divider());
-        card.addView(statusRow("流量远程",
-                control.relayOnline,
-                control.relayOnline
-                        ? (control.relayViewers > 0
-                                ? "中继观看中 " + control.relayViewers
-                                        + " 人"
-                                : "中继在线，非局域网可控")
-                        : "中继重连中"));
-        card.addView(divider());
-        card.addView(statusRow("屏幕", screenOn,
-                screenOn ? (screenLocked ? "亮屏 · 锁屏" : "亮屏")
-                        : "熄屏 · 远程可唤醒"));
+
+        // --- exceptions only ---
         if (!paired) {
             card.addView(divider());
             card.addView(pairingRow());
+        } else if (!connected) {
+            card.addView(divider());
+            String line = !control.agentChannelReason.isEmpty()
+                    ? control.agentChannelReason
+                    : control.agentWsHealthy
+                            ? "指令已连接，投屏重连中"
+                            : control.relayOnline
+                                    ? "投屏已连接，指令重连中"
+                                    : "未连接，正在重连";
+            card.addView(alertRow("连接", line));
         }
+        if (control.active()) {
+            card.addView(divider());
+            card.addView(alertRow("被控状态",
+                    "正在被控 · " + channel));
+        }
+        View missing = missingPermissionChips();
+        if (missing != null) {
+            card.addView(divider());
+            card.addView(missing);
+        }
+        if (accessibilityDisconnected) {
+            card.addView(divider());
+            card.addView(alertRow("无障碍", "已开启未连接"));
+        }
+
+        // --- merged info lines (neutral, red only if bad) ---
+        card.addView(divider());
+        card.addView(networkRateRow());
+        card.addView(divider());
+        card.addView(notifyRow());
+        card.addView(divider());
+        card.addView(deviceRow());
         fetchStatus();
+        return card;
+    }
+
+    /** Red exception row: the only kind of status row that
+     *  still carries a coloured dot. */
+    private View alertRow(String label, String value) {
+        LinearLayout row = row();
+        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
+        row.addView(dot(false));
+        TextView name = Ui.title(this, label);
+        name.setTextSize(15);
+        name.setPadding(Ui.dp(this, 10), 0, 0, 0);
+        row.addView(name, weight());
+        TextView state = Ui.sub(this, value);
+        state.setTextSize(13);
+        state.setTextColor(0xFFE5484D);
+        row.addView(state);
+        return row;
+    }
+
+    /** Quiet info row: neutral hollow dot when normal. */
+    private View infoRow(String label, boolean abnormal,
+                         String value) {
+        LinearLayout row = row();
+        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
+        row.addView(abnormal ? dot(false) : neutralDot());
+        TextView name = Ui.title(this, label);
+        name.setTextSize(15);
+        name.setPadding(Ui.dp(this, 10), 0, 0, 0);
+        row.addView(name, weight());
+        TextView state = Ui.sub(this, value);
+        state.setTextSize(13);
+        if (abnormal) state.setTextColor(0xFFE5484D);
+        row.addView(state);
+        return row;
+    }
+
+    private View neutralDot() {
+        View dot = new View(this);
+        int size = Ui.dp(this, 8);
+        dot.setLayoutParams(
+                new LinearLayout.LayoutParams(size, size));
+        GradientDrawable shape = new GradientDrawable();
+        shape.setShape(GradientDrawable.OVAL);
+        shape.setColor(0x00000000);
+        shape.setStroke(Math.max(1, Ui.dp(this, 1)),
+                Ui.withAlpha(Ui.muted(this), 0x80));
+        dot.setBackground(shape);
+        return dot;
+    }
+
+    /** 网络 + 速率 merged into one live line. */
+    private View networkRateRow() {
+        LinearLayout row = row();
+        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
+        boolean online = networkOnline();
+        row.addView(online ? neutralDot() : dot(false));
+        TextView name = Ui.title(this, "网络");
+        name.setTextSize(15);
+        name.setPadding(Ui.dp(this, 10), 0, 0, 0);
+        row.addView(name, weight());
+        TextView state = Ui.sub(this, networkLine);
+        state.setTextSize(13);
+        if (!online) state.setTextColor(0xFFE5484D);
+        row.addView(state);
+        if (lastTrafficAt == 0) {
+            lastRx = TrafficStats.getTotalRxBytes();
+            lastTx = TrafficStats.getTotalTxBytes();
+            lastTrafficAt = System.currentTimeMillis();
+        }
+        tickers.add(() -> {
+            long now = System.currentTimeMillis();
+            long rx = TrafficStats.getTotalRxBytes();
+            long tx = TrafficStats.getTotalTxBytes();
+            long dt = Math.max(1, now - lastTrafficAt);
+            long down = rx < 0 || lastRx < 0 ? 0
+                    : Math.max(0, (rx - lastRx) * 1000 / dt);
+            long up = tx < 0 || lastTx < 0 ? 0
+                    : Math.max(0, (tx - lastTx) * 1000 / dt);
+            lastRx = rx; lastTx = tx; lastTrafficAt = now;
+            state.setText(networkLine + " · ↓ "
+                    + formatBytes(down) + "/s ↑ "
+                    + formatBytes(up) + "/s");
+        });
+        return row;
+    }
+
+    /** 通知同步 + 推送模式 merged into one line. */
+    private View notifyRow() {
+        String mode = pushModeLabel();
+        String value;
+        boolean abnormal;
+        if (!paired) {
+            value = tokenExpired ? "配对已失效" : "未配对";
+            abnormal = true;
+        } else if (!notifyEnabled) {
+            value = "已暂停（云端关闭）";
+            abnormal = true;
+        } else if (!listener) {
+            value = "未开启通知使用权";
+            abnormal = true;
+        } else if (listenerDisconnected) {
+            value = "已开启未连接，正在重连";
+            abnormal = true;
+        } else if (pendingPushes > 0) {
+            value = "待发送 " + pendingPushes + " 条 · " + mode;
+            abnormal = true;
+        } else {
+            value = "同步正常 · " + mode;
+            abnormal = false;
+        }
+        return infoRow("通知", abnormal, value);
+    }
+
+    private String pushModeLabel() {
+        String mode = !push.androidRule.isEmpty()
+                ? push.androidRule : push.configuredMode;
+        if ("off".equals(mode)
+                || "off".equals(push.lastChannel)) return "已关闭";
+        if ("auto".equals(mode)) return "自动推送";
+        if ("yang".equals(mode)
+                || "yang".equals(push.lastChannel)) return "仅软件";
+        if ("bark".equals(mode)
+                || "bark".equals(push.lastChannel)) return "Bark";
+        return "以服务器为准";
+    }
+
+    /** Freed space shows other live state: battery / screen /
+     *  channel, one quiet line. */
+    private View deviceRow() {
+        StringBuilder value = new StringBuilder();
+        if (batteryPct >= 0) {
+            value.append("电量 ").append(batteryPct).append('%');
+            if (batteryCharging) value.append(" 充电中");
+            value.append(" · ");
+        }
+        value.append(screenOn
+                ? (screenLocked ? "亮屏锁屏" : "亮屏")
+                : "熄屏可唤醒");
+        if (!channel.isEmpty()) {
+            value.append(" · ").append(channel);
+        }
+        boolean low = batteryPct >= 0 && batteryPct <= 15
+                && !batteryCharging;
+        return infoRow("设备", low, value.toString());
+    }
+
+    /** 备份单独成卡 (with target / queue / last time). */
+    private View backupCard() {
+        LinearLayout card = card();
+        String value;
+        String detail = "";
+        if (!paired) {
+            value = tokenExpired ? "配对已失效" : "未配对";
+        } else if (!backup.fetched) {
+            value = "检测中";
+        } else if (!backup.known) {
+            value = "待服务器返回";
+        } else if (backup.count == 0) {
+            value = "暂无备份";
+            detail = backup.target;
+        } else {
+            value = "已备份 " + backup.count + " 项 · "
+                    + formatBytes(backup.bytes);
+            StringBuilder d = new StringBuilder(backup.target);
+            if (backup.queue > 0) {
+                d.append(" · 队列 ").append(backup.queue);
+            }
+            if (backup.updatedAt > 0) {
+                long mins = Math.max(0,
+                        System.currentTimeMillis() / 1000
+                                - backup.updatedAt) / 60;
+                d.append(mins < 1 ? " · 刚刚"
+                        : mins < 60 ? " · " + mins + " 分钟前"
+                        : mins < 1440
+                                ? " · " + (mins / 60) + " 小时前"
+                                : " · " + (mins / 1440) + " 天前");
+            }
+            detail = d.toString();
+        }
+        card.addView(cardTitle("备份", value));
+        if (!detail.isEmpty()) {
+            TextView sub = Ui.sub(this, detail);
+            sub.setTextSize(12);
+            sub.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 2));
+            card.addView(sub);
+        }
         return card;
     }
 
@@ -544,7 +738,7 @@ public class MainActivity extends Activity {
                         ? OrbView.MODE_CONNECTED
                         : needsSetup ? OrbView.MODE_SETUP
                         : OrbView.MODE_OFFLINE);
-        int size = Ui.dp(this, 168);
+        int size = Ui.dp(this, 216);
         LinearLayout.LayoutParams orbParams =
                 new LinearLayout.LayoutParams(size, size);
         orbParams.gravity = Gravity.CENTER_HORIZONTAL;
@@ -553,18 +747,13 @@ public class MainActivity extends Activity {
                 : !paired ? (tokenExpired ? "配对已失效" : "未配对")
                 : connected ? "已连接 · 待命" : "重连中";
         TextView title = Ui.title(this, headline);
-        title.setTextSize(19);
+        title.setTextSize(21);
         title.setGravity(Gravity.CENTER);
         block.addView(title, wrap());
-        int granted = 0;
-        for (boolean permission : permissions) {
-            if (permission) granted++;
-        }
-        String sub = channel + " · 权限 " + granted + "/"
-                + permissions.length
-                + (granting ? " · 正在自动授予…" : "")
-                + (lanIp.isEmpty() ? " · 流量中继"
-                        : " · 局域网 " + lanIp);
+        // One quiet line; granted permissions are silent.
+        String sub = (granting ? "正在自动授予权限…"
+                : lanIp.isEmpty() ? "流量中继 · 非局域网可控"
+                        : "局域网 " + lanIp);
         TextView subView = Ui.sub(this, sub);
         subView.setTextSize(12);
         subView.setGravity(Gravity.CENTER);
@@ -573,12 +762,13 @@ public class MainActivity extends Activity {
         return block;
     }
 
-    /** 权限红绿圆点：绿=已开，红=未开，点红直达
-     *  （可自动授且 ADB 已配对时一键授权，否则直达系统页）。 */
-    private View permissionDots() {
-        String[] names = {"通知", "无障碍", "悬浮", "电池",
-                "安装", "设置", "电话", "位置", "相机", "麦克",
-                "通知栏", "自启", "后台", "风控"};
+    /** Only missing permissions appear (red chips, tap to
+     *  fix); granted ones are never listed. Manual Honor
+     *  items keep their own card below. Null when all good. */
+    private View missingPermissionChips() {
+        String[] names = {"通知使用权", "无障碍", "悬浮窗", "电池",
+                "安装", "修改设置", "电话短信", "位置", "相机",
+                "麦克风", "通知栏"};
         int[] targets = {
                 Controlled.PERM_LISTENER,
                 Controlled.PERM_ACCESSIBILITY,
@@ -590,43 +780,52 @@ public class MainActivity extends Activity {
                 Controlled.PERM_APP_DETAILS,
                 Controlled.PERM_APP_DETAILS,
                 Controlled.PERM_APP_DETAILS,
-                Controlled.PERM_NOTIFICATION,
-                Controlled.PERM_AUTOSTART,
-                Controlled.PERM_BACKGROUND_POPUP,
-                Controlled.PERM_RISK_CONTROL};
+                Controlled.PERM_NOTIFICATION};
+        java.util.List<Integer> missing = new ArrayList<>();
+        for (int i = 0; i < names.length; i++) {
+            if (!permissions[i]) missing.add(i);
+        }
+        if (missing.isEmpty()) return null;
         LinearLayout block = new LinearLayout(this);
         block.setOrientation(LinearLayout.VERTICAL);
-        block.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 10));
-        for (int rowIndex = 0; rowIndex < 2; rowIndex++) {
+        block.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+        TextView label = Ui.sub(this,
+                "待开启权限（点按处理）");
+        label.setTextSize(12);
+        label.setTextColor(0xFFE5484D);
+        block.addView(label);
+        // Chips wrap three per row.
+        for (int r = 0; r < missing.size(); r += 3) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
-            for (int col = 0; col < 7; col++) {
-                int i = rowIndex * 7 + col;
-                LinearLayout cell = new LinearLayout(this);
-                cell.setOrientation(LinearLayout.VERTICAL);
-                cell.setGravity(Gravity.CENTER_HORIZONTAL);
-                cell.setPadding(0, Ui.dp(this, 4), 0,
-                        Ui.dp(this, 4));
-                View dot = dot(permissions[i]);
-                LinearLayout.LayoutParams dotParams =
-                        new LinearLayout.LayoutParams(
-                                Ui.dp(this, 11), Ui.dp(this, 11));
-                dotParams.gravity = Gravity.CENTER_HORIZONTAL;
-                cell.addView(dot, dotParams);
-                TextView label = Ui.sub(this, names[i]);
-                label.setTextSize(10);
-                label.setGravity(Gravity.CENTER);
-                label.setPadding(0, Ui.dp(this, 3), 0, 0);
-                cell.addView(label, wrap());
-                final int index = i;
+            LinearLayout.LayoutParams rowParams = wrap();
+            rowParams.topMargin = Ui.dp(this, 8);
+            for (int c = 0; c < 3; c++) {
+                if (r + c >= missing.size()) {
+                    row.addView(new View(this),
+                            new LinearLayout.LayoutParams(0, 1, 1f));
+                    continue;
+                }
+                int i = missing.get(r + c);
+                TextView chip = Ui.sub(this, "● " + names[i]);
+                chip.setTextSize(13);
+                chip.setTextColor(0xFFE5484D);
+                chip.setGravity(Gravity.CENTER);
+                chip.setPadding(Ui.dp(this, 6), Ui.dp(this, 9),
+                        Ui.dp(this, 6), Ui.dp(this, 9));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setCornerRadius(Ui.dp(this, 999));
+                bg.setColor(Ui.dark(this) ? 0x33E5484D
+                        : 0x1AE5484D);
+                bg.setStroke(Math.max(1, Ui.dp(this, 1)),
+                        0x66E5484D);
+                chip.setBackground(bg);
+                chip.setClickable(true);
                 final int target = targets[i];
-                cell.setClickable(true);
-                cell.setOnClickListener(v -> {
+                chip.setOnClickListener(v -> {
                     press(v);
-                    if (permissions[index]) return;
-                    boolean manual = index >= 11;
-                    if (!manual && adb.paired && adb.enabled) {
-                        // ADB 一键授权（含无障碍）。
+                    forceCollect = true;
+                    if (adb.paired && adb.enabled) {
                         try {
                             Controlled.autoGrantPermissions(
                                     this, this::refresh);
@@ -640,10 +839,14 @@ public class MainActivity extends Activity {
                     }
                     refresh();
                 });
-                row.addView(cell, new LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                LinearLayout.LayoutParams chipParams =
+                        new LinearLayout.LayoutParams(0,
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                1f);
+                if (c > 0) chipParams.leftMargin = Ui.dp(this, 8);
+                row.addView(chip, chipParams);
             }
-            block.addView(row, wrap());
+            block.addView(row, rowParams);
         }
         return block;
     }
@@ -699,100 +902,13 @@ public class MainActivity extends Activity {
     }
 
     private void press(View view) {
-        view.animate().scaleX(0.96f).scaleY(0.96f)
-                .setDuration(90).withEndAction(() -> view.animate()
+        view.animate().scaleX(0.92f).scaleY(0.92f)
+                .setDuration(110).withEndAction(() -> view.animate()
                         .scaleX(1f).scaleY(1f)
-                        .setDuration(140).start()).start();
-    }
-
-    /** 推送模式 (read-only): 自动 / 仅软件 / 仅 Bark as set on
-     *  the server / iPhone. When the server does not expose the
-     *  configured mode to this phone, the effective channel of
-     *  the most recent dispatch is shown instead — never a
-     *  guessed mode. No tap target: nothing to edit here. */
-    private View pushModeRow() {
-        String mode = !push.androidRule.isEmpty()
-                ? push.androidRule : push.configuredMode;
-        String value;
-        String detail;
-        boolean on;
-        if (!paired) {
-            value = tokenExpired ? "配对已失效" : "未配对";
-            detail = "";
-            on = false;
-        } else if ("off".equals(mode)) {
-            value = "已关闭";
-            detail = "";
-            on = false;
-        } else if ("auto".equals(mode)) {
-            value = "自动";
-            detail = "";
-            on = true;
-        } else if ("yang".equals(mode)) {
-            value = "仅软件";
-            detail = "";
-            on = true;
-        } else if ("bark".equals(mode)) {
-            value = "仅 Bark";
-            detail = "";
-            on = true;
-        } else if ("bark".equals(push.lastChannel)) {
-            value = "Bark";
-            detail = "";
-            on = true;
-        } else if ("yang".equals(push.lastChannel)) {
-            value = "软件";
-            detail = "";
-            on = true;
-        } else if ("off".equals(push.lastChannel)) {
-            value = "已关闭";
-            detail = "";
-            on = false;
-        } else {
-            // Server has not exposed the mode and no dispatch
-            // yet: say so instead of guessing 自动.
-            value = "以服务器为准";
-            detail = "";
-            on = notifyEnabled;
-        }
-        return detailRow("推送模式", on, value, detail);
-    }
-
-    /** 备份 (read-only): this phone's album backup on the
-     *  server drive — storage target, backed-up count/size,
-     *  last backup time and queue. This client uploads no
-     *  backup itself, so its local queue is the pending-push
-     *  count already shown above; a server-reported queue is
-     *  shown when the status answer carries one. */
-    private View backupRow() {
-        String value;
-        String detail;
-        boolean on;
-        if (!paired) {
-            value = tokenExpired ? "配对已失效" : "未配对";
-            detail = "";
-            on = false;
-        } else if (!backup.fetched) {
-            value = "检测中";
-            detail = "";
-            on = false;
-        } else if (!backup.known) {
-            // No server answer yet (endpoint absent/offline):
-            // never claim 正常 without evidence.
-            value = "待服务器返回";
-            detail = "";
-            on = false;
-        } else if (backup.count == 0) {
-            value = "暂无备份";
-            detail = "";
-            on = false;
-        } else {
-            value = "已备份 " + backup.count + " 项 · "
-                    + formatBytes(backup.bytes);
-            detail = "";
-            on = true;
-        }
-        return detailRow("备份", on, value, detail);
+                        .setDuration(220)
+                        .setInterpolator(new android.view.animation
+                                .OvershootInterpolator(2.2f))
+                        .start()).start();
     }
 
     private static String formatBytes(long bytes) {
@@ -807,21 +923,6 @@ public class MainActivity extends Activity {
         }
         return String.format(Locale.ROOT, "%.2f GB",
                 bytes / 1073741824.0);
-    }
-
-    /** Status row with a quiet detail line under it. */
-    private View detailRow(String label, boolean on,
-                           String value, String detail) {
-        LinearLayout block = new LinearLayout(this);
-        block.setOrientation(LinearLayout.VERTICAL);
-        block.addView(statusRow(label, on, value));
-        if (detail != null && !detail.isEmpty()) {
-            TextView sub = Ui.sub(this, detail);
-            sub.setTextSize(12);
-            sub.setPadding(Ui.dp(this, 18), 0, 0, Ui.dp(this, 10));
-            block.addView(sub);
-        }
-        return block;
     }
 
     private View overlayCard() {
@@ -854,38 +955,6 @@ public class MainActivity extends Activity {
     }
 
     private long lastRx, lastTx, lastTrafficAt;
-    private View trafficRow() {
-        LinearLayout row = row();
-        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
-        row.addView(dot(networkOnline()));
-        TextView name = Ui.title(this, "速率");
-        name.setTextSize(15);
-        name.setPadding(Ui.dp(this, 10), 0, 0, 0);
-        row.addView(name, weight());
-        TextView state = Ui.sub(this, "↓ 0 B/s  ↑ 0 B/s");
-        state.setTextSize(13);
-        state.setTextColor(Ui.accent(this));
-        row.addView(state);
-        if (lastTrafficAt == 0) {
-            lastRx = TrafficStats.getTotalRxBytes();
-            lastTx = TrafficStats.getTotalTxBytes();
-            lastTrafficAt = System.currentTimeMillis();
-        }
-        tickers.add(() -> {
-            long now = System.currentTimeMillis();
-            long rx = TrafficStats.getTotalRxBytes();
-            long tx = TrafficStats.getTotalTxBytes();
-            long dt = Math.max(1, now - lastTrafficAt);
-            long down = rx < 0 || lastRx < 0 ? 0
-                    : Math.max(0, (rx - lastRx) * 1000 / dt);
-            long up = tx < 0 || lastTx < 0 ? 0
-                    : Math.max(0, (tx - lastTx) * 1000 / dt);
-            lastRx = rx; lastTx = tx; lastTrafficAt = now;
-            state.setText("↓ " + formatBytes(down) + "/s  ↑ " + formatBytes(up) + "/s");
-        });
-        return row;
-    }
-
     private boolean networkOnline() {
         return !"未连接".equals(networkLine);
     }
@@ -975,7 +1044,7 @@ public class MainActivity extends Activity {
     private View statusRow(String label, boolean on, String value) {
         LinearLayout row = row();
         row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
-        row.addView(dot(on));
+        row.addView(on ? neutralDot() : dot(false));
         TextView name = Ui.title(this, label);
         name.setTextSize(15);
         name.setPadding(Ui.dp(this, 10), 0, 0, 0);
@@ -993,7 +1062,7 @@ public class MainActivity extends Activity {
         block.setOrientation(LinearLayout.VERTICAL);
         LinearLayout row = row();
         row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
-        row.addView(dot(paired));
+        row.addView(paired ? neutralDot() : dot(false));
         TextView name = Ui.title(this, "配对");
         name.setTextSize(15);
         name.setPadding(Ui.dp(this, 10), 0, 0, 0);
@@ -1415,28 +1484,16 @@ public class MainActivity extends Activity {
         return view;
     }
 
-    /** Quiet small button, radius 12 (not a big capsule):
-     *  primary is ink-filled, secondary blue-green glass. */
+    /** Capsule button (5.3 redesign): primary is the
+     *  sky->mint gradient with dark text, secondary is
+     *  white glass with a hairline rim; tall touch target,
+     *  ripple, no flat ink block. */
     private TextView button(String text, boolean primary) {
-        TextView button = new TextView(this);
-        button.setText(text);
-        button.setTextSize(13);
-        button.setTypeface(Typeface.create(
-                "sans-serif-medium", Typeface.NORMAL));
-        button.setGravity(Gravity.CENTER);
-        button.setPadding(Ui.dp(this, 16), Ui.dp(this, 9),
-                Ui.dp(this, 16), Ui.dp(this, 9));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(Ui.dp(this, 12));
-        if (primary) {
-            bg.setColor(Ui.ink(this));
-            button.setTextColor(Ui.bg(this));
-        } else {
-            bg.setColor(Ui.dark(this) ? 0xFF1E2A26 : 0xFFF2F8F4);
-            button.setTextColor(Ui.ink(this));
-        }
-        button.setBackground(bg);
-        button.setClickable(true);
+        TextView button = Ui.capsule(this, text, primary);
+        button.setTextSize(14);
+        button.setMinHeight(Ui.dp(this, 52));
+        button.setPadding(Ui.dp(this, 18), Ui.dp(this, 14),
+                Ui.dp(this, 18), Ui.dp(this, 14));
         return button;
     }
 
