@@ -139,6 +139,213 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (showPermissions) {
+            showPermissions = false;
+            rebuild();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refresh();
+        handler.removeCallbacks(tick);
+        handler.postDelayed(tick, 1000);
+    }
+
+    @Override
+    protected void onPause() {
+        handler.removeCallbacks(tick);
+        super.onPause();
+    }
+
+    // --- state --------------------------------------------------------------
+
+    private void collect() {
+        paired = state(() -> Controlled.paired(this));
+        tokenExpired = !paired
+                && state(() -> Controlled.tokenExpired(this));
+        listener = state(() -> Controlled.listenerEnabled(this));
+        listenerDisconnected = listener && !state(
+                () -> Controlled.listenerConnected(this));
+        try {
+            notifyEnabled = Controlled.notifyEnabled(this);
+        } catch (Throwable ignored) {
+            notifyEnabled = true;
+        }
+        granting = state(() -> Controlled.grantingPermissions());
+        grantSummary = Controlled.grantSummary();
+        try {
+            pendingPushes = Controlled.pendingPushCount(this);
+        } catch (Throwable ignored) {
+            pendingPushes = 0;
+        }
+        pairMessage = Controlled.pairMessage();
+        pairWaiting = state(() -> Controlled.pairWaiting());
+        adbMessage = Controlled.adbMessage();
+        permissions = new boolean[]{
+                listener,
+                state(() -> Controlled.accessibilityEnabled(this)),
+                state(() -> Controlled.overlayGranted(this)),
+                state(() -> Controlled.batteryOk(this)),
+                state(() -> Controlled.installGranted(this)),
+                state(() -> Controlled.writeSettingsGranted(this)),
+                state(() -> Controlled.phoneSmsGranted(this)),
+                state(() -> Controlled.locationGranted(this)),
+                state(() -> Controlled.cameraGranted(this)),
+                state(() -> Controlled.micGranted(this)),
+                state(() -> Controlled.notificationGranted(this)),
+                state(() -> Controlled.autostartVisited(this)),
+                state(() -> Controlled.backgroundPopupVisited(this)),
+                state(() -> Controlled.riskControlVisited(this)),
+        };
+        try {
+            control = Controlled.controlStatus();
+        } catch (Throwable ignored) {
+            control = new Controlled.ControlStatus();
+        }
+        try {
+            adb = Controlled.adbStatus(this);
+        } catch (Throwable ignored) {
+            adb = new Controlled.AdbStatus();
+        }
+        try {
+            push = Controlled.pushStatus(this);
+        } catch (Throwable ignored) {
+            push = new Controlled.PushStatus();
+        }
+        accessibilityDisconnected = permissions[1]
+                && !state(() -> Controlled
+                        .accessibilityConnected());
+        if (adb.paired) {
+            // Pairing landed: the typed code is spent, never
+            // prefill it again if the field ever reappears.
+            typedCode = "";
+            codeError = "";
+        }
+    }
+
+    private String signature() {
+        StringBuilder sig = new StringBuilder();
+        sig.append(showPermissions).append('|').append(serverLine).append('|').append(paired).append('|').append(tokenExpired)
+                .append('|').append(listener)
+                .append('|').append(listenerDisconnected)
+                .append('|').append(notifyEnabled)
+                .append('|').append(granting)
+                .append('|').append(accessibilityDisconnected)
+                .append('|').append(pendingPushes)
+                .append('|').append(grantSummary)
+                .append('|').append(codeError)
+                .append('|').append(pairMessage)
+                .append('|').append(pairWaiting)
+                .append('|').append(adbMessage);
+        for (boolean permission : permissions) {
+            sig.append('|').append(permission);
+        }
+        sig.append('|').append(control.relayOnline)
+                .append('|').append(control.relayViewers)
+                .append('|').append(control.relayOwners)
+                .append('|').append(control.relayGuests)
+                .append('|').append(control.relaySince)
+                .append('|').append(control.relayOwnerSince)
+                .append('|').append(control.relayGuestSince)
+                .append('|').append(control.lanWatching)
+                .append('|').append(control.lanSince)
+                .append('|').append(control.agentCommand)
+                .append('|').append(control.agentSince)
+                .append('|').append(control.agentLastCommand)
+                .append('|').append(control.agentLastAt)
+                .append('|').append(control.agentWsConnected)
+                .append('|').append(control.agentWsHealthy)
+                .append('|').append(control.agentChannelReason)
+                .append('|').append(adb.wirelessDebuggingOn)
+                .append('|').append(adb.paired)
+                .append('|').append(adb.enabled)
+                .append('|').append(adb.connected)
+                .append('|').append(adb.connecting)
+                .append('|').append(adb.projectMediaAllowed)
+                .append('|').append(adb.lastConnectedAt)
+                .append('|').append(adb.lastFailure)
+                .append('|').append(push.configuredMode)
+                .append('|').append(push.androidRule)
+                .append('|').append(push.lastChannel)
+                .append('|').append(push.lastChannelAt)
+                .append('|').append(push.iosOnline)
+                .append('|').append(backup.fetched)
+                .append('|').append(backup.known)
+                .append('|').append(backup.count)
+                .append('|').append(backup.bytes)
+                .append('|').append(backup.updatedAt)
+                .append('|').append(backup.queue)
+                .append('|').append(backup.target)
+                .append('|').append(UpdateChecker.hasUpdate())
+                .append('|').append(UpdateChecker.statusText());
+        return sig.toString();
+    }
+
+    /** Re-read state; rebuild only on change, else tick labels. */
+    private void refresh() {
+        collect();
+        if (pairingInputFocused && !adb.paired
+                && adbMessage.equals(shownAdbMessage)
+                && content.getChildCount() > 0) {
+            // Typing the pairing code: do not recreate the
+            // field under the user's fingers for unrelated
+            // state flips. The deferred rebuild lands on blur,
+            // on submit, or when the ADB result line changes.
+            for (Runnable ticker : tickers) ticker.run();
+            return;
+        }
+        if (!signature().equals(shownSignature)
+                || content.getChildCount() == 0) {
+            rebuildPage();
+        } else {
+            for (Runnable ticker : tickers) ticker.run();
+        }
+    }
+
+    private void rebuild() {
+        collect();
+        rebuildPage();
+    }
+
+    private void rebuildPage() {
+        shownSignature = signature();
+        shownAdbMessage = adbMessage;
+        // The rebuilt page's field (if any) starts unfocused;
+        // a stale true here would defer rebuilds forever.
+        pairingInputFocused = false;
+        int scrollY = scrollView == null ? 0 : scrollView.getScrollY();
+        tickers.clear();
+        content.removeAllViews();
+        content.addView(page(), new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        if (scrollY > 0 && scrollView != null) {
+            ScrollView target = scrollView;
+            target.post(() -> target.scrollTo(0, scrollY));
+        }
+        for (Runnable ticker : tickers) ticker.run();
+    }
+
+    // --- page ---------------------------------------------------------------
+
+    private View page() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setClipChildren(false);
+        int pad = Ui.dp(this, 20);
+        root.setPadding(pad, Ui.dp(this, 18), pad, Ui.dp(this, 28));
+
+        LinearLayout header = row();
+        TextView title = Ui.title(this, "YANG");
+        title.setTextSize(26);
+        header.addView(title, weight());
+        header.addView(headerPill());
+        root.addView(header);
+
         root.addView(statusCard(), cardParams(16));
         root.addView(adbCard(), cardParams(12));
         View manual = manualCard();
@@ -966,7 +1173,7 @@ public class MainActivity extends Activity {
         return row;
     }
 
-    /** On: mint accent fill. Off: hollow ring. */
+    /** On: soft green fill. Off: hollow ring. */
     private View dot(boolean on) {
         View dot = new View(this);
         int size = Ui.dp(this, 8);
@@ -997,7 +1204,7 @@ public class MainActivity extends Activity {
     }
 
     /** Quiet small button, radius 12 (not a big capsule):
-     *  primary is ink-filled, secondary light mint fill. */
+     *  primary is ink-filled, secondary blue-green glass. */
     private TextView button(String text, boolean primary) {
         TextView button = new TextView(this);
         button.setText(text);
@@ -1013,7 +1220,7 @@ public class MainActivity extends Activity {
             bg.setColor(Ui.ink(this));
             button.setTextColor(Ui.bg(this));
         } else {
-            bg.setColor(Ui.dark(this) ? 0xFF1C332E : Ui.LIGHT_BG);
+            bg.setColor(Ui.dark(this) ? 0xFF1E2A26 : 0xFFF2F8F4);
             button.setTextColor(Ui.ink(this));
         }
         button.setBackground(bg);
