@@ -48,17 +48,28 @@ final class ImeEngine {
         final double score;
         /** 本地纠错候选（近音/邻键/盲打），UI 小标记。 */
         final boolean corrected;
+        /** 候选上方小字编码（7.3，与 iPhone 同效果）：
+         *  拼音/T9 为切分拼写（ni'hao），五笔为全码，
+         *  双拼为解码后的拼音。点小字按编码前缀筛选
+         *  候选，再点取消；组字变化自动清筛选。 */
+        final String code;
 
         Candidate(String text, int consumed, double score) {
-            this(text, consumed, score, false);
+            this(text, consumed, score, false, "");
         }
 
         Candidate(String text, int consumed, double score,
                   boolean corrected) {
+            this(text, consumed, score, corrected, "");
+        }
+
+        Candidate(String text, int consumed, double score,
+                  boolean corrected, String code) {
             this.text = text;
             this.consumed = consumed;
             this.score = score;
             this.corrected = corrected;
+            this.code = code == null ? "" : code;
         }
 
         @Override
@@ -298,16 +309,19 @@ final class ImeEngine {
         final String firstSyllable;
         /** Segment as shown in the composition display. */
         final String display;
+        /** Candidate small-print code (segmented spelling). */
+        final String code;
 
         Edge(String text, int consumed, double score,
              String spelling, String firstSyllable,
-             String display) {
+             String display, String code) {
             this.text = text;
             this.consumed = consumed;
             this.score = score;
             this.spelling = spelling;
             this.firstSyllable = firstSyllable;
             this.display = display;
+            this.code = code == null ? "" : code;
         }
     }
 
@@ -373,7 +387,7 @@ final class ImeEngine {
             edges.add(new Edge(texts[rank], consumed,
                     edgeScore(key, texts[rank], rank, typeBonus,
                             learning),
-                    key, first, display));
+                    key, first, display, displayForKey(key)));
         }
     }
 
@@ -414,7 +428,8 @@ final class ImeEngine {
                                 -2.5, learning),
                         input.substring(pos, pos + len),
                         firstSyllable(word.key),
-                        input.substring(pos, pos + len)));
+                        input.substring(pos, pos + len),
+                        displayForKey(word.key)));
                 if (++added >= 10) break;
             }
         }
@@ -447,6 +462,7 @@ final class ImeEngine {
         }
         // Raw fallback guarantees a complete path always.
         edges.add(new Edge(input.substring(pos, pos + 1), 1, -30,
+                input.substring(pos, pos + 1),
                 input.substring(pos, pos + 1),
                 input.substring(pos, pos + 1),
                 input.substring(pos, pos + 1)));
@@ -487,6 +503,7 @@ final class ImeEngine {
                         edgeScore(word.key, word.text, word.rank,
                                 -3.0, learning),
                         word.key, firstSyllable(word.key),
+                        displayForKey(word.key),
                         displayForKey(word.key)));
                 if (++added >= 8) break;
             }
@@ -517,6 +534,7 @@ final class ImeEngine {
         edges.add(new Edge(digits.substring(pos, pos + 1), 1, -30,
                 digits.substring(pos, pos + 1),
                 digits.substring(pos, pos + 1),
+                digits.substring(pos, pos + 1),
                 digits.substring(pos, pos + 1)));
         return edges;
     }
@@ -530,16 +548,18 @@ final class ImeEngine {
         final String firstSpelling;
         final String firstSyllable;
         final String display;
+        final String code;
 
         Path(String text, double score, int firstConsumed,
              String firstSpelling, String firstSyllable,
-             String display) {
+             String display, String code) {
             this.text = text;
             this.score = score;
             this.firstConsumed = firstConsumed;
             this.firstSpelling = firstSpelling;
             this.firstSyllable = firstSyllable;
             this.display = display;
+            this.code = code == null ? "" : code;
         }
     }
 
@@ -555,7 +575,7 @@ final class ImeEngine {
         @SuppressWarnings("unchecked")
         List<Path>[] dp = new List[n + 1];
         dp[n] = new ArrayList<>();
-        dp[n].add(new Path("", 0, 0, "", "", ""));
+        dp[n].add(new Path("", 0, 0, "", "", "", ""));
         for (int pos = n - 1; pos >= 0; pos--) {
             List<Edge> edges = t9
                     ? t9Edges(input, pos, learning)
@@ -583,7 +603,11 @@ final class ImeEngine {
                             tail.display.isEmpty()
                                     ? edge.display
                                     : edge.display + "'"
-                                            + tail.display));
+                                            + tail.display,
+                            tail.code.isEmpty()
+                                    ? edge.code
+                                    : edge.code + "'"
+                                            + tail.code));
                 }
             }
             merged.sort((a, b) -> Double.compare(b.score, a.score));
@@ -643,7 +667,8 @@ final class ImeEngine {
                 continue;
             }
             if (byText.putIfAbsent(path.text, new Candidate(
-                    path.text, input.length(), path.score)) == null) {
+                    path.text, input.length(), path.score,
+                    false, path.code)) == null) {
                 sentences++;
             }
             if (sentences >= sentenceCap) break;
@@ -658,14 +683,16 @@ final class ImeEngine {
                 continue;
             }
             if (byText.putIfAbsent(edge.text, new Candidate(
-                    edge.text, edge.consumed, edge.score)) == null) {
+                    edge.text, edge.consumed, edge.score,
+                    false, edge.code)) == null) {
                 segments++;
             }
             if (segments >= 28) break;
         }
         out.addAll(byText.values());
         if (out.isEmpty()) {
-            out.add(new Candidate(input, input.length(), -30));
+            out.add(new Candidate(input, input.length(), -30,
+                    false, input));
         }
         return dedup(out);
     }
@@ -700,7 +727,7 @@ final class ImeEngine {
         if (!t9 && "ok".equals(input)) hit = "OK";
         if (hit == null) return dedup(base);
         List<Candidate> out = new ArrayList<>();
-        out.add(new Candidate(hit, input.length(), 99));
+        out.add(new Candidate(hit, input.length(), 99, false, input));
         out.addAll(base);
         return dedup(out);
     }
@@ -766,7 +793,7 @@ final class ImeEngine {
             if (!baseClean && score < baseTop - 4) continue;
             existing.add(top.text);
             corrected.add(new Candidate(top.text,
-                    input.length(), score, true));
+                    input.length(), score, true, top.code));
         }
         if (corrected.isEmpty()) return dedup(base);
         corrected.sort((a, b) -> Double.compare(b.score,
@@ -953,12 +980,13 @@ final class ImeEngine {
         for (String[] e : hits) {
             if (seenText.add(e[1])) {
                 out.add(new Candidate(e[1], input.length(),
-                        10 - e[0].length()));
+                        10 - e[0].length(), false, e[0]));
             }
             if (out.size() >= 24) break;
         }
         if (out.isEmpty()) {
-            out.add(new Candidate(input, input.length(), 0));
+            out.add(new Candidate(input, input.length(), 0,
+                    false, input));
         }
         return out;
     }
@@ -1094,7 +1122,7 @@ final class ImeEngine {
                     learning)) {
                 merged.add(new Candidate(c.text,
                         input.length(), c.score,
-                        c.corrected));
+                        c.corrected, c.code));
             }
         }
         merged.sort((a, b) -> Double.compare(

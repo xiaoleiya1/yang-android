@@ -182,6 +182,12 @@ public class YangImeService extends InputMethodService {
     /** T9 digit buffer + chosen spelling filter. */
     private final StringBuilder t9Digits = new StringBuilder();
     private String t9Filter = "";
+    /** 7.3 候选上方小字编码筛选（与 iPhone 同效果）：
+     *  点小字按编码前缀筛选候选、再点取消。筛选绑定
+     *  设置时的组字快照，组字一变（打字/删除/选词
+     *  消耗一段/切键盘）自动清筛选。 */
+    private String codeFilter = "";
+    private String codeFilterBuffer = "";
     private final StringBuilder currentWord = new StringBuilder();
     private boolean shift;
     private boolean caps;
@@ -344,6 +350,8 @@ public class YangImeService extends InputMethodService {
         composing.setLength(0);
         t9Digits.setLength(0);
         t9Filter = "";
+        codeFilter = "";
+        codeFilterBuffer = "";
         currentWord.setLength(0);
         candidateExpanded = false;
     }
@@ -994,20 +1002,20 @@ public class YangImeService extends InputMethodService {
         int rowWidth = 0;
         for (int i = 0; i < candidates.size(); i++) {
             ImeEngine.Candidate candidate = candidates.get(i);
-            int chipWidth = Ui.dp(this,
-                    30 + candidate.text.length() * 19);
+            int chipWidth = Ui.dp(this, 30 + Math.max(
+                    candidate.text.length() * 19,
+                    candidate.code.length() * 7));
             if (rowWidth > 0 && rowWidth + chipWidth > screenW) {
                 grid.addView(row);
                 row = keyRow();
                 rowWidth = 0;
             }
             rowWidth += chipWidth;
-            TextView chip = candidateChip(candidate.text + (candidate.corrected ? "✎" : ""),
-                    i == 0, () -> commitCandidate(candidate));
+            View chip = codedCandidateChip(candidate, i == 0);
             LinearLayout.LayoutParams params =
                     new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT,
-                            Ui.dp(this, 46));
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
             params.setMargins(Ui.dp(this, 3), Ui.dp(this, 3),
                     Ui.dp(this, 3), Ui.dp(this, 3));
             chip.setLayoutParams(params);
@@ -2284,15 +2292,50 @@ saveList("custom_symbols", symbols);
         updateCandidates();
     }
 
+    private String bufferKey() {
+        return kbType + "|" + t9Digits + "|" + composing;
+    }
+
+    /** Active small-print code filter, or "" — a composing
+     *  change since it was set clears it automatically. */
+    private String activeCodeFilter() {
+        if (codeFilter.isEmpty()) return "";
+        if (!bufferKey().equals(codeFilterBuffer)) {
+            codeFilter = "";
+            codeFilterBuffer = "";
+            return "";
+        }
+        return codeFilter;
+    }
+
+    /** Tap the small code above a candidate: filter by
+     *  that code; tap the same code again to cancel. */
+    private void toggleCodeFilter(String code) {
+        if (code == null || code.isEmpty()) return;
+        if (code.equals(activeCodeFilter())) {
+            codeFilter = "";
+            codeFilterBuffer = "";
+        } else {
+            codeFilter = code;
+            codeFilterBuffer = bufferKey();
+        }
+        if (candidateExpanded) rebuildBody();
+        updateCandidates();
+    }
+
     /** Engine candidates for the current buffer (cached:
-     *  updateCandidates + expanded grid ask repeatedly). */
+     *  updateCandidates + expanded grid ask repeatedly).
+     *  The small-print code filter applies on top of the
+     *  cached list, so the highlighted first candidate and
+     *  space always pick from what is shown; a filter that
+     *  would leave zero candidates falls back to all. */
     private List<ImeEngine.Candidate> currentCandidates() {
         String key = kbType + "|" + t9Digits + "|"
                 + composing + "|" + t9Filter + "|"
                 + learningVersion;
         if (key.equals(candidateCacheKey)
                 && candidateCache != null) {
-            return candidateCache;
+            return applyCodeFilter(candidateCache);
         }
         List<ImeEngine.Candidate> result;
         if (t9Digits.length() > 0) {
@@ -2314,7 +2357,21 @@ saveList("custom_symbols", symbols);
         }
         candidateCacheKey = key;
         candidateCache = result;
-        return result;
+        return applyCodeFilter(result);
+    }
+
+    private List<ImeEngine.Candidate> applyCodeFilter(
+            List<ImeEngine.Candidate> base) {
+        String filter = activeCodeFilter();
+        if (filter.isEmpty()) return new ArrayList<>(base);
+        List<ImeEngine.Candidate> filtered = new ArrayList<>();
+        for (ImeEngine.Candidate candidate : base) {
+            if (candidate.code.startsWith(filter)) {
+                filtered.add(candidate);
+            }
+        }
+        return filtered.isEmpty()
+                ? new ArrayList<>(base) : filtered;
     }
 
     private void commitFirstCandidate() {
@@ -2459,9 +2516,8 @@ saveList("custom_symbols", symbols);
                     currentCandidates();
             for (int i = 0; i < candidates.size(); i++) {
                 ImeEngine.Candidate candidate = candidates.get(i);
-                candidateRow.addView(candidateChip(candidate.text + (candidate.corrected ? "✎" : ""),
-                        i == 0,
-                        () -> commitCandidate(candidate)));
+                candidateRow.addView(codedCandidateChip(
+                        candidate, i == 0));
             }
         } else if (composing.length() > 0) {
             status = kbType == KB_WUBI
@@ -2476,9 +2532,8 @@ saveList("custom_symbols", symbols);
                     currentCandidates();
             for (int i = 0; i < candidates.size(); i++) {
                 ImeEngine.Candidate candidate = candidates.get(i);
-                candidateRow.addView(candidateChip(candidate.text + (candidate.corrected ? "✎" : ""),
-                        i == 0,
-                        () -> commitCandidate(candidate)));
+                candidateRow.addView(codedCandidateChip(
+                        candidate, i == 0));
             }
         } else if (mode == MODE_EN && currentWord.length() > 0) {
             status = currentWord.toString();
@@ -2587,6 +2642,77 @@ saveList("custom_symbols", symbols);
         chip.animate().alpha(1f).translationY(0)
                 .setDuration(130).start();
         return chip;
+    }
+
+    /** 7.3 候选两行芯片（与 iPhone 同效果）：上方小字
+     *  编码胶囊（拼音/T9 拼写、五笔全码、双拼解码
+     *  拼音），点小字按该编码筛选候选、再点取消，
+     *  选中态 accent；下方候选本身点按正常上屏。
+     *  无编码时退回单行芯片。 */
+    private View codedCandidateChip(
+            ImeEngine.Candidate candidate, boolean first) {
+        TextView chip = candidateChip(
+                candidate.text
+                        + (candidate.corrected ? "✎" : ""),
+                first, () -> commitCandidate(candidate));
+        if (candidate.code.isEmpty()) return chip;
+        boolean selected = candidate.code
+                .equals(activeCodeFilter());
+        TextView codeView = new TextView(this);
+        codeView.setText(candidate.code);
+        codeView.setTextSize(9);
+        codeView.setTypeface(Typeface.create(
+                "sans-serif-medium", Typeface.BOLD));
+        codeView.setTextColor(selected
+                ? inkColor() : mutedColor());
+        codeView.setGravity(Gravity.CENTER);
+        codeView.setSingleLine(true);
+        codeView.setPadding(Ui.dp(this, 6), 0,
+                Ui.dp(this, 6), 0);
+        int codeStyle = selected ? KEY_ACCENT : KEY_GREY;
+        codeView.setBackground(keyBg(codeStyle, 999));
+        LinearLayout.LayoutParams codeParams =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Ui.dp(this, 14));
+        codeParams.gravity = Gravity.CENTER_HORIZONTAL;
+        codeView.setLayoutParams(codeParams);
+        codeView.setClickable(true);
+        codeView.setFocusable(false);
+        codeView.setContentDescription(
+                "按编码 " + candidate.code + " 筛选候选");
+        codeView.setOnClickListener(v -> {
+            haptic(v);
+            toggleCodeFilter(candidate.code);
+        });
+        attachPressFeedback(codeView, codeStyle, 999);
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams wrapParams =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        wrapParams.setMargins(Ui.dp(this, 2), Ui.dp(this, 1),
+                Ui.dp(this, 2), Ui.dp(this, 1));
+        wrap.setLayoutParams(wrapParams);
+        LinearLayout.LayoutParams chipParams =
+                (LinearLayout.LayoutParams)
+                        chip.getLayoutParams();
+        chipParams.gravity = Gravity.CENTER_HORIZONTAL;
+        chipParams.setMargins(0, Ui.dp(this, 1), 0, 0);
+        chip.setLayoutParams(chipParams);
+        // Rise/fade as one unit, not text-only.
+        chip.animate().cancel();
+        chip.setAlpha(1f);
+        chip.setTranslationY(0);
+        wrap.addView(codeView);
+        wrap.addView(chip);
+        wrap.setAlpha(0f);
+        wrap.setTranslationY(Ui.dp(this, 6));
+        wrap.animate().alpha(1f).translationY(0)
+                .setDuration(130).start();
+        return wrap;
     }
 
     // ------------------------------------------------------------ voice bar
