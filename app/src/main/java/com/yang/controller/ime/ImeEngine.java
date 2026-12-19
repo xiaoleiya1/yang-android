@@ -10,7 +10,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * YANG 输入法引擎 7.1 — original native implementation.
+ * YANG 输入法引擎 7.4 — original native implementation.
  *
  * Architecture borrowed (not code) from studying rime/librime
  * (segmentor -> translator -> dictionary/user-dict), trime
@@ -53,6 +53,9 @@ final class ImeEngine {
          *  双拼为解码后的拼音。点小字按编码前缀筛选
          *  候选，再点取消；组字变化自动清筛选。 */
         final String code;
+        /** 7.4 候选来源/优先级层：自定义>个人>上下文>
+         *  通用>普通>热词（热词不抢私词）。 */
+        final int source;
 
         Candidate(String text, int consumed, double score) {
             this(text, consumed, score, false, "");
@@ -65,11 +68,18 @@ final class ImeEngine {
 
         Candidate(String text, int consumed, double score,
                   boolean corrected, String code) {
+            this(text, consumed, score, corrected, code,
+                    SRC_NORMAL);
+        }
+
+        Candidate(String text, int consumed, double score,
+                  boolean corrected, String code, int source) {
             this.text = text;
             this.consumed = consumed;
             this.score = score;
             this.corrected = corrected;
             this.code = code == null ? "" : code;
+            this.source = source;
         }
 
         @Override
@@ -78,10 +88,50 @@ final class ImeEngine {
         }
     }
 
+    static final int SRC_CUSTOM = 0;
+    static final int SRC_PERSONAL = 1;
+    static final int SRC_CONTEXT = 2;
+    static final int SRC_COMMON = 3;
+    static final int SRC_NORMAL = 4;
+    static final int SRC_HOT = 5;
+
+    /** 7.4 长按候选菜单数据层（服务层渲染）。 */
+    static final String[][] CANDIDATE_MENU = {
+            {"pin", "固定置顶"}, {"delete", "删除该词"},
+            {"phrase", "加常用语"}, {"copy", "复制"},
+            {"cancel", "取消"}};
+
+    /** 7.4 权重选项：开关/上下文/自定义/置顶/删词。
+     *  纯离线时热词强制关；热词为本地种子表，
+     *  无在线抓取源时不发任何请求（诚实边界）。 */
+    static final class Options {
+        boolean fuzzy = true;
+        boolean correction = true;
+        boolean hot = true;
+        boolean offlineOnly = false;
+        String context = "";
+        List<String> customPhrases = new ArrayList<>();
+        Set<String> pinned = new HashSet<>();
+        Set<String> blocked = new HashSet<>();
+        long nowMillis = System.currentTimeMillis();
+        boolean hotEffective() { return hot && !offlineOnly; }
+    }
+
+    private static Options OPT = new Options();
+
+    static void setOptions(Options options) {
+        OPT = options == null ? new Options() : options;
+    }
+
+    static Options options() { return OPT; }
+
     /** User word-frequency learning (选词调频), backed by
-     *  SharedPreferences in the service. */
+     *  SharedPreferences in the service. 个人词库与基础
+     *  离线词库分离存储。 */
     interface Learning {
         int count(String text);
+        /** 最近选用时刻（刚选上浮/长期降权），0=未知。 */
+        default long lastUsedMillis(String text) { return 0; }
     }
 
     private static final Learning NO_LEARNING = text -> 0;
@@ -109,6 +159,9 @@ final class ImeEngine {
             INITIALS_SIG = new HashMap<>();
     private static int maxKeyLen;
     private static final Map<String, Integer> KEY_ORDER =
+            new HashMap<>();
+    /** 字->常用读音（自定义短语/置顶词匹配编码用）。 */
+    private static final Map<Character, String> CHAR_PINYIN =
             new HashMap<>();
 
     private static final class WordEntry {
@@ -191,6 +244,13 @@ final class ImeEngine {
                         k -> new ArrayList<>()).add(key);
             }
             String[] texts = entry.getValue().split(" ");
+            if (SYLLABLES.contains(key)) {
+                for (String t : texts) {
+                    if (t.length() == 1) {
+                        CHAR_PINYIN.putIfAbsent(t.charAt(0), key);
+                    }
+                }
+            }
             List<List<String>> segmentations = segmentations(key);
             if (!segmentations.isEmpty()
                     && segmentations.get(0).size() >= 2) {
@@ -333,11 +393,23 @@ final class ImeEngine {
         return 2.2 / (1.0 + rank * 0.7);
     }
 
-    private static double learnBonus(Learning learning,
-                                     String text) {
+    /** 7.4 权重：选过持续加权（对数封顶），刚选临时
+     *  上浮（10分钟/1小时/1天三档），长期不点按
+     *  30天半衰期降权（下限保留25%，不彻底遗忘）。 */
+    static double learnBonus(Learning learning, String text) {
         int count = learning == null ? 0 : learning.count(text);
         if (count <= 0) return 0;
-        return Math.min(8.0, 2.0 * Math.log1p(count));
+        double base = Math.min(8.0, 2.0 * Math.log1p(count));
+        long last = learning.lastUsedMillis(text);
+        if (last <= 0) return base;
+        long age = Math.max(0, OPT.nowMillis - last);
+        double days = age / 86400000.0;
+        double decay = Math.max(0.25,
+                Math.pow(0.5, days / 30.0));
+        double recent = age <= 10 * 60000L ? 3.0
+                : age <= 3600000L ? 1.5
+                : age <= 86400000L ? 0.6 : 0;
+        return base * decay + recent;
     }
 
     /**
@@ -370,6 +442,12 @@ final class ImeEngine {
         if (rank >= 5) score -= (rank - 4) * 0.14;
         if (rank >= 8) score -= (rank - 7) * 0.18;
         score += learnBonus(learning, text);
+        // 7.4 上下文联想加权：读光标前文字预判下一词。
+        if (OPT.context != null && !OPT.context.isEmpty()
+                && ImeAi.isAssociated(
+                        ImeAi.contextTail(OPT.context), text)) {
+            score += 3.2;
+        }
         return score;
     }
 
@@ -732,6 +810,221 @@ final class ImeEngine {
         return dedup(out);
     }
 
+
+    // ------------------------------------------------------------ 7.4 优先级排序
+
+    /** 本地热词种子（拼音=词）：开关控制，纯离线强制关，
+     *  不发网络请求；排在个人/上下文之后，不抢私词。 */
+    private static final String HOT_TABLE =
+            "guobu=国补 yijiuhuanxin=以旧换新 xinkuan=新款 "
+            + "xianhuo=现货 youhui=优惠 fenqi=分期 mianxi=免息 "
+            + "daoshoujia=到手价 yunshanfu=云闪付 tieba=贴膜 "
+            + "ganghuamo=钢化膜 baohuke=保护壳";
+
+    static String phrasePinyin(String text) {
+        build();
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            String py = CHAR_PINYIN.get(text.charAt(i));
+            if (py == null) return "";
+            out.append(py);
+        }
+        return out.toString();
+    }
+
+    static String phraseInitials(String text) {
+        build();
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            String py = CHAR_PINYIN.get(text.charAt(i));
+            if (py == null) return "";
+            out.append(py.charAt(0));
+        }
+        return out.toString();
+    }
+
+    /** 自定义/置顶/热词与当前输入是否匹配（全拼前缀、
+     *  简拼前缀、T9 签名前缀）。单字母弱匹配不注入，
+     *  保 wo/w->我 等短输入验收。 */
+    static boolean matchesInput(String text, String input,
+                                boolean t9) {
+        if (text == null || input == null || input.isEmpty()) {
+            return false;
+        }
+        String py = phrasePinyin(text);
+        if (py.isEmpty()) return false;
+        if (t9) {
+            return input.length() >= 2 && (ImeDictionary
+                    .t9Signature(py).startsWith(input)
+                    || ImeDictionary.t9Signature(
+                            phraseInitials(text))
+                            .startsWith(input));
+        }
+        if (py.equals(input)) return true;
+        if (input.length() < 2) return false;
+        return py.startsWith(input)
+                || phraseInitials(text).startsWith(input);
+    }
+
+    /**
+     * 7.4 优先级：固定置顶/自定义短语 > 高频个人词 >
+     * 上下文匹配 > 通用常用（原序）> 普通匹配 > 热词。
+     * 删词（blocked）直接移除；整段消费的个人/上下文
+     * 候选可越过首选，分段候选排在首选之后保整句。
+     */
+    static List<Candidate> rankCandidates(
+            List<Candidate> base, String input, boolean t9,
+            Learning learning, boolean injectMatch) {
+        build();
+        if (learning == null) learning = NO_LEARNING;
+        List<Candidate> work = new ArrayList<>();
+        for (Candidate c : base) {
+            if (!OPT.blocked.contains(c.text)) work.add(c);
+        }
+        if (work.isEmpty() && !base.isEmpty()) {
+            // 删光也不能空候选：保留原始兜底一条。
+            work.add(base.get(base.size() - 1));
+        }
+        Set<String> present = new HashSet<>();
+        for (Candidate c : work) present.add(c.text);
+        List<Candidate> tier0 = new ArrayList<>();
+        if (injectMatch) {
+            for (String phrase : OPT.customPhrases) {
+                if (phrase == null || phrase.isEmpty()
+                        || phrase.length() > 16
+                        || OPT.blocked.contains(phrase)
+                        || !matchesInput(phrase, input, t9)) {
+                    continue;
+                }
+                tier0.add(new Candidate(phrase, input.length(),
+                        90, false, phrasePinyin(phrase),
+                        SRC_CUSTOM));
+                present.add(phrase);
+            }
+            for (String pinned : OPT.pinned) {
+                if (present.contains(pinned)
+                        || OPT.blocked.contains(pinned)
+                        || !matchesInput(pinned, input, t9)) {
+                    continue;
+                }
+                tier0.add(new Candidate(pinned, input.length(),
+                        95, false, phrasePinyin(pinned),
+                        SRC_CUSTOM));
+                present.add(pinned);
+            }
+        }
+        // 已在列表中的置顶/自定义提到最前。
+        List<Candidate> rest = new ArrayList<>();
+        for (Candidate c : work) {
+            if (OPT.pinned.contains(c.text)
+                    || OPT.customPhrases.contains(c.text)) {
+                tier0.add(new Candidate(c.text, c.consumed,
+                        c.score + 50, c.corrected, c.code,
+                        SRC_CUSTOM));
+            } else {
+                rest.add(c);
+            }
+        }
+        tier0.sort((a, b) -> Double.compare(b.score, a.score));
+        String tail = ImeAi.contextTail(
+                OPT.context == null ? "" : OPT.context);
+        List<Candidate> wholeBoost = new ArrayList<>();
+        List<Candidate> segBoost = new ArrayList<>();
+        List<Candidate> normal = new ArrayList<>();
+        for (Candidate c : rest) {
+            boolean personal = learning.count(c.text) >= 3;
+            boolean context = !tail.isEmpty()
+                    && ImeAi.isAssociated(tail, c.text);
+            if (personal || context) {
+                Candidate tagged = new Candidate(c.text,
+                        c.consumed, c.score, c.corrected, c.code,
+                        personal ? SRC_PERSONAL : SRC_CONTEXT);
+                if (c.consumed >= input.length()) {
+                    wholeBoost.add(tagged);
+                } else {
+                    segBoost.add(tagged);
+                }
+            } else {
+                normal.add(c);
+            }
+        }
+        wholeBoost.sort((a, b) -> {
+            if (a.source != b.source) return a.source - b.source;
+            return Double.compare(b.score, a.score);
+        });
+        segBoost.sort((a, b) -> {
+            if (a.source != b.source) return a.source - b.source;
+            return Double.compare(b.score, a.score);
+        });
+        List<Candidate> out = new ArrayList<>();
+        out.addAll(tier0);
+        out.addAll(wholeBoost);
+        if (!normal.isEmpty()) out.add(normal.remove(0));
+        out.addAll(segBoost);
+        out.addAll(normal);
+        out = dedup(out);
+        // 热词注入：排在个人/上下文之后、至少第4位，
+        // 永不抢私词与首选。
+        if (injectMatch && OPT.hotEffective()) {
+            Set<String> seen = new HashSet<>();
+            for (Candidate c : out) seen.add(c.text);
+            for (String token : HOT_TABLE.split(" ")) {
+                int eq = token.indexOf('=');
+                if (eq <= 0) continue;
+                String py = token.substring(0, eq);
+                String text = token.substring(eq + 1);
+                if (OPT.blocked.contains(text)) continue;
+                if (seen.contains(text)) {
+                    // 热词已在词典候选中：标记来源；若有
+                    // 个人/上下文候选排在其后，热词让位到
+                    // 它们之后（不抢私词），否则保持原位。
+                    for (int i = 0; i < out.size(); i++) {
+                        if (!out.get(i).text.equals(text)) continue;
+                        Candidate c = out.get(i);
+                        if (c.source == SRC_CUSTOM
+                                || c.source == SRC_PERSONAL
+                                || c.source == SRC_CONTEXT) break;
+                        out.set(i, new Candidate(c.text,
+                                c.consumed, c.score, c.corrected,
+                                c.code, SRC_HOT));
+                        int moveTo = i;
+                        for (int j = i + 1; j < out.size(); j++) {
+                            int src = out.get(j).source;
+                            if (src == SRC_PERSONAL
+                                    || src == SRC_CONTEXT) {
+                                moveTo = j;
+                            }
+                        }
+                        if (moveTo > i) {
+                            out.add(moveTo, out.remove(i));
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                boolean hit = t9
+                        ? input.length() >= 3 && ImeDictionary
+                                .t9Signature(py).startsWith(input)
+                        : input.length() >= 3
+                                && py.startsWith(input);
+                if (!hit) continue;
+                int insert = Math.min(out.size(), 3);
+                for (int i = 0; i < out.size(); i++) {
+                    int src = out.get(i).source;
+                    if (src == SRC_CUSTOM || src == SRC_PERSONAL
+                            || src == SRC_CONTEXT) {
+                        insert = Math.max(insert, i + 1);
+                    }
+                }
+                out.add(Math.min(insert, out.size()),
+                        new Candidate(text, input.length(), -5,
+                                false, py, SRC_HOT));
+                seen.add(text);
+            }
+        }
+        return dedup(out);
+    }
+
     // ------------------------------------------------------------ public API
 
     static List<Candidate> pinyinCandidates(String input,
@@ -739,8 +1032,10 @@ final class ImeEngine {
         List<Candidate> base = assemble(input, false, "",
                 learning);
         if (input == null || input.length() < 3
-                || input.length() > 18) {
-            return withShortCommon(input, false, base);
+                || input.length() > 18 || !OPT.correction) {
+            return rankCandidates(withShortCommon(
+                    input, false, base), input == null ? "" : input,
+                    false, learning, true);
         }
         build();
         Set<String> existing = new HashSet<>();
@@ -748,7 +1043,7 @@ final class ImeEngine {
         double baseTop = base.isEmpty() ? -30
                 : base.get(0).score;
         List<Candidate> corrected = new ArrayList<>();
-        for (String variant : ImeAi.pinyinVariants(input)) {
+        for (String variant : ImeAi.pinyinVariants(input, OPT.fuzzy)) {
             if (corrected.size() >= 3) break;
             boolean dictWord = ImeDictionary.PINYIN
                     .containsKey(variant)
@@ -795,7 +1090,10 @@ final class ImeEngine {
             corrected.add(new Candidate(top.text,
                     input.length(), score, true, top.code));
         }
-        if (corrected.isEmpty()) return dedup(base);
+        if (corrected.isEmpty()) {
+            return rankCandidates(dedup(base), input, false,
+                    learning, true);
+        }
         corrected.sort((a, b) -> Double.compare(b.score,
                 a.score));
         ImeAi.diagCorrections += corrected.size();
@@ -821,14 +1119,17 @@ final class ImeEngine {
             out.addAll(corrected);
             out.addAll(base.subList(head, base.size()));
         }
-        return dedup(out);
+        return rankCandidates(dedup(out), input, false,
+                learning, true);
     }
 
     static List<Candidate> t9Candidates(String digits,
                                         String filter,
                                         Learning learning) {
-        return withShortCommon(digits, true,
-                assemble(digits, true, filter, learning));
+        return rankCandidates(withShortCommon(digits, true,
+                assemble(digits, true, filter, learning)),
+                digits == null ? "" : digits, true, learning,
+                true);
     }
 
     /** Segmented composition display, e.g. wo'xiang'qu or
@@ -988,7 +1289,8 @@ final class ImeEngine {
             out.add(new Candidate(input, input.length(), 0,
                     false, input));
         }
-        return out;
+        return rankCandidates(out, input, false, learning,
+                false);
     }
 
     /** 小鹤双拼：声母 v=zh i=ch u=sh，其余同键；
@@ -1132,6 +1434,7 @@ final class ImeEngine {
             if (seen.add(c.text)) out.add(c);
             if (out.size() >= 24) break;
         }
-        return out;
+        return rankCandidates(out, input, false, learning,
+                false);
     }
 }

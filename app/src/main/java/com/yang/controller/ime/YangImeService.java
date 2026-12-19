@@ -58,7 +58,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * YANG 输入法 7.2 — same visual spec as iOS: light grey base
+ * YANG 输入法 7.4 — same visual spec as iOS: light grey base
  * (#E9EBEF), white rounded keys, grey function keys
  * (#D3D7DE), radius 10, light shadow. Default keyboard is
  * the 9-key (T9) pad (left punctuation column, 3x3 letter
@@ -169,10 +169,28 @@ public class YangImeService extends InputMethodService {
     private boolean lastExpanded;
     private boolean candidateExpanded;
     private boolean hapticsEnabled = true;
+    /** 7.4 开关：模糊拼音/智能纠错/热词/纯离线总开关，
+     *  震动强度 0关1弱2中3强。 */
+    private boolean fuzzyEnabled = true;
+    private boolean correctionEnabled = true;
+    private boolean hotEnabled = true;
+    private boolean offlineOnly = false;
+    private int hapticLevel = 2;
+    /** 密码框：不学习、不联想、不读上下文、不记剪贴。 */
+    private boolean passwordField = false;
+    /** 长按候选菜单目标词，空=无菜单。 */
+    private String menuWord = "";
 
     /** 选词调频： picked-word counts, persisted as JSON. */
     private final Map<String, Integer> learned =
             new HashMap<>();
+    /** 个人词库元数据（与基础词库分离）：最近选用/
+     *  固定置顶/删除该词。 */
+    private final Map<String, Long> lastUsed = new HashMap<>();
+    private final Set<String> pinnedWords =
+            new LinkedHashSet<>();
+    private final Set<String> blockedWords =
+            new LinkedHashSet<>();
     private int learningVersion;
     private String candidateCacheKey = "";
     private List<ImeEngine.Candidate> candidateCache;
@@ -257,7 +275,15 @@ public class YangImeService extends InputMethodService {
         floatBottomDp = prefs.getInt("float_bottom", 24);
         kbType = prefs.getInt("kb_type", KB_T9);
         hapticsEnabled = prefs.getBoolean("haptics", true);
+        fuzzyEnabled = prefs.getBoolean("ime_fuzzy", true);
+        correctionEnabled = prefs.getBoolean(
+                "ime_correction", true);
+        hotEnabled = prefs.getBoolean("ime_hot", true);
+        offlineOnly = prefs.getBoolean("ime_offline", false);
+        hapticLevel = prefs.getInt("haptic_level",
+                hapticsEnabled ? 2 : 0);
         loadLearning();
+        loadPersonalMeta();
         mode = kbType == KB_EN ? MODE_EN : MODE_PINYIN;
         loadToolbarTools();
         voiceModels = new VoiceModelManager(this);
@@ -302,6 +328,8 @@ public class YangImeService extends InputMethodService {
         // Fresh field (or restart): drop any stale buffer so a
         // leftover composing state can never eat new keystrokes.
         clearBuffers();
+        passwordField = isPasswordField(info);
+        if (passwordField) lastCommitted = "";
         shift = false;
         if (!listening) statusText = "";
         if (body != null) {
@@ -354,6 +382,7 @@ public class YangImeService extends InputMethodService {
         codeFilterBuffer = "";
         currentWord.setLength(0);
         candidateExpanded = false;
+        menuWord = "";
     }
 
     // ------------------------------------------------------------ learning
@@ -373,11 +402,68 @@ public class YangImeService extends InputMethodService {
         }
     }
 
+    private boolean isPasswordField(EditorInfo info) {
+        if (info == null) return false;
+        int type = info.inputType;
+        int cls = type & android.text.InputType.TYPE_MASK_CLASS;
+        int variation = type
+                & android.text.InputType.TYPE_MASK_VARIATION;
+        if (cls == android.text.InputType.TYPE_CLASS_TEXT) {
+            return variation == android.text.InputType
+                    .TYPE_TEXT_VARIATION_PASSWORD
+                    || variation == android.text.InputType
+                            .TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    || variation == android.text.InputType
+                            .TYPE_TEXT_VARIATION_WEB_PASSWORD;
+        }
+        if (cls == android.text.InputType.TYPE_CLASS_NUMBER) {
+            return variation == android.text.InputType
+                    .TYPE_NUMBER_VARIATION_PASSWORD;
+        }
+        return false;
+    }
+
+    private void loadPersonalMeta() {
+        pinnedWords.clear();
+        pinnedWords.addAll(loadList("ime_pinned"));
+        blockedWords.clear();
+        blockedWords.addAll(loadList("ime_blocked"));
+        lastUsed.clear();
+        try {
+            JSONObject json = new JSONObject(
+                    prefs.getString("ime_last_used", "{}"));
+            java.util.Iterator<String> keys = json.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                long value = json.optLong(key);
+                if (value > 0) lastUsed.put(key, value);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void savePersonalMeta() {
+        saveList("ime_pinned", new ArrayList<>(pinnedWords));
+        saveList("ime_blocked", new ArrayList<>(blockedWords));
+        try {
+            JSONObject json = new JSONObject();
+            for (Map.Entry<String, Long> e
+                    : lastUsed.entrySet()) {
+                json.put(e.getKey(), e.getValue());
+            }
+            prefs.edit().putString("ime_last_used",
+                    json.toString()).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void learnWord(String text) {
-        if (text == null || text.isEmpty()
-                || text.length() > 8) {
+        if (passwordField || text == null || text.isEmpty()
+                || text.length() > 16) {
             return;
         }
+        blockedWords.remove(text);
+        lastUsed.put(text, System.currentTimeMillis());
         learned.merge(text, 1, Integer::sum);
         if (learned.size() > 600) {
             // Prune the least-used quarter.
@@ -399,10 +485,56 @@ public class YangImeService extends InputMethodService {
                     json.toString()).apply();
         } catch (Throwable ignored) {
         }
+        savePersonalMeta();
     }
 
     private ImeEngine.Learning learning() {
-        return text -> learned.getOrDefault(text, 0);
+        if (passwordField) return text -> 0;
+        return new ImeEngine.Learning() {
+            @Override
+            public int count(String text) {
+                return learned.getOrDefault(text, 0);
+            }
+
+            @Override
+            public long lastUsedMillis(String text) {
+                return lastUsed.getOrDefault(text, 0L);
+            }
+        };
+    }
+
+    /** 7.4 权重选项：开关+光标前上下文（密码框不读）
+     *  +自定义短语/置顶/删词。纯离线时热词强制关。 */
+    private ImeEngine.Options imeOptions() {
+        ImeEngine.Options options = new ImeEngine.Options();
+        options.fuzzy = fuzzyEnabled;
+        options.correction = correctionEnabled;
+        options.hot = hotEnabled;
+        options.offlineOnly = offlineOnly;
+        options.nowMillis = System.currentTimeMillis();
+        if (!passwordField) {
+            options.customPhrases = customPhrases();
+            options.pinned = new LinkedHashSet<>(pinnedWords);
+            options.blocked = new LinkedHashSet<>(blockedWords);
+            try {
+                InputConnection ic =
+                        getCurrentInputConnection();
+                CharSequence before = ic == null ? null
+                        : ic.getTextBeforeCursor(32, 0);
+                options.context = before == null ? ""
+                        : before.toString();
+            } catch (Throwable ignored) {
+                options.context = lastCommitted;
+            }
+            if (options.context.isEmpty()) {
+                options.context = lastCommitted;
+            }
+        }
+        return options;
+    }
+
+    private void applyImeOptions() {
+        ImeEngine.setOptions(imeOptions());
     }
 
     // ------------------------------------------------------------ colors
@@ -483,9 +615,14 @@ public class YangImeService extends InputMethodService {
     }
 
     private void haptic(View view) {
-        if (!hapticsEnabled) return;
-        view.performHapticFeedback(
-                HapticFeedbackConstants.KEYBOARD_TAP);
+        if (!hapticsEnabled || hapticLevel <= 0) return;
+        int constant = hapticLevel == 1
+                ? HapticFeedbackConstants.CLOCK_TICK
+                : hapticLevel == 3
+                        ? HapticFeedbackConstants.LONG_PRESS
+                        : HapticFeedbackConstants.KEYBOARD_TAP;
+        view.performHapticFeedback(constant,
+                HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
     }
 
     /** Press visual: shrink slightly + darken, spring back
@@ -1628,7 +1765,7 @@ public class YangImeService extends InputMethodService {
             if (clipboard != null) {
                 clipboard.setPrimaryClip(ClipData.newPlainText(
                         "yang-ime", ImeAi.diagnostics()
-                                + " 版本=7.2 键盘=" + kbType
+                                + " 版本=7.4 键盘=" + kbType
                                 + " 模式=" + mode
                                 + " 面板页=" + panelPage));
             }
@@ -2039,6 +2176,17 @@ saveList("custom_symbols", symbols);
         return pad;
     }
 
+    private TextView toggleKey(String label, boolean on,
+                               Runnable toggle) {
+        return key(label + (on ? " 开" : " 关"), 1.5f,
+                on ? KEY_ACCENT : KEY_WHITE, () -> {
+                    toggle.run();
+                    learningVersion++;
+                    rebuildBody();
+                    updateCandidates();
+                });
+    }
+
     private View settingsPad() {
         LinearLayout pad = new LinearLayout(this);
         pad.setOrientation(LinearLayout.VERTICAL);
@@ -2073,12 +2221,45 @@ saveList("custom_symbols", symbols);
         // 7.1 砍冗余：打开YANG/键盘选择/定制工具栏只在
         // 面板（及工具栏）保留一处，设置页不再重复。
         pad.addView(floating);
+        // 7.4 权重开关：模糊拼音/智能纠错/热词/纯离线。
+        LinearLayout weights = keyRow();
+        weights.addView(toggleKey("模糊拼音", fuzzyEnabled,
+                () -> {
+                    fuzzyEnabled = !fuzzyEnabled;
+                    prefs.edit().putBoolean("ime_fuzzy",
+                            fuzzyEnabled).apply();
+                }));
+        weights.addView(toggleKey("智能纠错",
+                correctionEnabled, () -> {
+                    correctionEnabled = !correctionEnabled;
+                    prefs.edit().putBoolean("ime_correction",
+                            correctionEnabled).apply();
+                }));
+        weights.addView(toggleKey("热词", hotEnabled
+                && !offlineOnly, () -> {
+                    hotEnabled = !hotEnabled;
+                    prefs.edit().putBoolean("ime_hot",
+                            hotEnabled).apply();
+                }));
+        weights.addView(toggleKey("纯离线", offlineOnly,
+                () -> {
+                    offlineOnly = !offlineOnly;
+                    prefs.edit().putBoolean("ime_offline",
+                            offlineOnly).apply();
+                    statusText = offlineOnly
+                            ? "纯离线已开，热词/联网语音已关"
+                            : "纯离线已关";
+                }));
+        pad.addView(weights);
         LinearLayout feel = keyRow();
-        feel.addView(key("震动反馈 " + (hapticsEnabled
-                        ? "开" : "关"), 1.5f,
-                hapticsEnabled ? KEY_ACCENT : KEY_WHITE, () -> {
-                    hapticsEnabled = !hapticsEnabled;
-                    prefs.edit().putBoolean("haptics",
+        String[] hapticNames = {"关", "弱", "中", "强"};
+        feel.addView(key("震动 " + hapticNames[hapticLevel],
+                1.5f, hapticLevel > 0 ? KEY_ACCENT : KEY_WHITE,
+                () -> {
+                    hapticLevel = (hapticLevel + 1) % 4;
+                    hapticsEnabled = hapticLevel > 0;
+                    prefs.edit().putInt("haptic_level",
+                            hapticLevel).putBoolean("haptics",
                             hapticsEnabled).apply();
                     rebuildBody();
                 }));
@@ -2088,8 +2269,10 @@ saveList("custom_symbols", symbols);
                 this::backToKeyboard));
         feel.addView(key("清除选词学习", 1.5f, KEY_WHITE, () -> {
             learned.clear();
+            lastUsed.clear();
             learningVersion++;
-            prefs.edit().remove("ime_learned").apply();
+            prefs.edit().remove("ime_learned")
+                    .remove("ime_last_used").apply();
             statusText = "选词学习已清除";
             updateCandidates();
         }));
@@ -2330,9 +2513,16 @@ saveList("custom_symbols", symbols);
      *  space always pick from what is shown; a filter that
      *  would leave zero candidates falls back to all. */
     private List<ImeEngine.Candidate> currentCandidates() {
+        applyImeOptions();
         String key = kbType + "|" + t9Digits + "|"
                 + composing + "|" + t9Filter + "|"
-                + learningVersion;
+                + learningVersion + "|" + fuzzyEnabled
+                + correctionEnabled + hotEnabled + offlineOnly
+                + passwordField + "|"
+                + ImeEngine.options().context + "|"
+                + pinnedWords.hashCode() + "|"
+                + blockedWords.hashCode() + "|"
+                + customPhrases().hashCode();
         if (key.equals(candidateCacheKey)
                 && candidateCache != null) {
             return applyCodeFilter(candidateCache);
@@ -2501,7 +2691,14 @@ saveList("custom_symbols", symbols);
 
     private void updateCandidates() {
         if (candidateRow == null || statusView == null) return;
+        applyImeOptions();
         candidateRow.removeAllViews();
+        if (!menuWord.isEmpty()) {
+            renderCandidateMenu();
+            statusView.setText(menuWord);
+            updateChrome();
+            return;
+        }
         String status = statusText;
         if (t9Digits.length() > 0) {
             status = ImeEngine.segmentDisplay(
@@ -2559,7 +2756,11 @@ saveList("custom_symbols", symbols);
             status = "⌃ " + lastCommitted;
             java.util.Set<String> seenAssoc =
                     new java.util.HashSet<>();
-            for (String word : ImeAi.nextWords(lastCommitted)) {
+            java.util.List<String> assoc =
+                    ImeAi.predictCompletion(lastCommitted);
+            String emoji = ImeAi.emojiFor(lastCommitted);
+            if (!emoji.isEmpty()) assoc.add(emoji);
+            for (String word : assoc) {
                 if (!seenAssoc.add(word)) continue;
                 candidateRow.addView(candidateChip(word, false,
                         () -> {
@@ -2575,6 +2776,59 @@ saveList("custom_symbols", symbols);
             candidateScroll.scrollTo(0, 0);
         }
         updateChrome();
+    }
+
+    /** 7.4 长按候选菜单：固定置顶/删除该词/加常用语/
+     *  复制/取消，候选栏内渲染，不弹窗不跳页。 */
+    private void renderCandidateMenu() {
+        String word = menuWord;
+        for (String[] item : ImeEngine.CANDIDATE_MENU) {
+            String id = item[0];
+            String label = id.equals("pin")
+                    && pinnedWords.contains(word)
+                    ? "取消置顶" : item[1];
+            candidateRow.addView(candidateChip(label,
+                    id.equals("pin"), () -> {
+                        menuWord = "";
+                        switch (id) {
+                            case "pin":
+                                if (!pinnedWords.remove(word)) {
+                                    pinnedWords.add(word);
+                                    blockedWords.remove(word);
+                                    statusText = "已固定置顶";
+                                } else {
+                                    statusText = "已取消置顶";
+                                }
+                                savePersonalMeta();
+                                break;
+                            case "delete":
+                                blockedWords.add(word);
+                                pinnedWords.remove(word);
+                                learned.remove(word);
+                                lastUsed.remove(word);
+                                savePersonalMeta();
+                                statusText = "已删除该词";
+                                break;
+                            case "phrase":
+                                addCustomPhrase(word);
+                                statusText = "已加常用语";
+                                break;
+                            case "copy":
+                                if (clipboard != null) {
+                                    clipboard.setPrimaryClip(
+                                            ClipData.newPlainText(
+                                                    "YANG", word));
+                                }
+                                statusText = "已复制";
+                                break;
+                            default:
+                                statusText = "";
+                                break;
+                        }
+                        learningVersion++;
+                        updateCandidates();
+                    }));
+        }
     }
 
     private TextView spellingChip(String spelling) {
@@ -2655,6 +2909,12 @@ saveList("custom_symbols", symbols);
                 candidate.text
                         + (candidate.corrected ? "✎" : ""),
                 first, () -> commitCandidate(candidate));
+        chip.setOnLongClickListener(v -> {
+            haptic(v);
+            menuWord = candidate.text;
+            updateCandidates();
+            return true;
+        });
         if (candidate.code.isEmpty()) return chip;
         boolean selected = candidate.code
                 .equals(activeCodeFilter());
@@ -2898,6 +3158,10 @@ saveList("custom_symbols", symbols);
     }
 
     private void noteCommitted(String text) {
+        if (passwordField) {
+            lastCommitted = "";
+            return;
+        }
         if (text == null || text.isEmpty()) return;
         String trimmed = text.replaceAll("[。？！，、,.!?\\s]+$", "");
         if (trimmed.isEmpty()) {
@@ -2913,7 +3177,9 @@ saveList("custom_symbols", symbols);
         return !hasBuffer() && !listening
                 && statusText.isEmpty()
                 && (mode == MODE_PINYIN || mode == MODE_EN)
-                && !ImeAi.nextWords(lastCommitted).isEmpty();
+                && !passwordField
+                && !ImeAi.predictCompletion(lastCommitted)
+                        .isEmpty();
     }
 
     // ------------------------------------------------------------ voice
@@ -3013,7 +3279,13 @@ saveList("custom_symbols", symbols);
         }
         destroyRecognizer();
         recognizerOnDevice = onDeviceAvailable
-                && !voiceForceRegular;
+                && (!voiceForceRegular || offlineOnly);
+        if (offlineOnly && !onDeviceAvailable) {
+            statusText = "纯离线：设备无离线语音模型";
+            toast("纯离线模式下无离线语音可用");
+            updateCandidates();
+            return;
+        }
         try {
             recognizer = recognizerOnDevice
                     ? SpeechRecognizer
@@ -3068,7 +3340,8 @@ saveList("custom_symbols", symbols);
                 destroyRecognizer();
                 // On-device recognizer without a zh model:
                 // fall back to the regular service once.
-                if (recognizerOnDevice && !voiceRetryUsed
+                if (recognizerOnDevice && !offlineOnly
+                        && !voiceRetryUsed
                         && (error == SpeechRecognizer
                                 .ERROR_LANGUAGE_UNAVAILABLE
                         || error == SpeechRecognizer
@@ -3162,7 +3435,7 @@ saveList("custom_symbols", symbols);
         intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
         intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE,
                 getPackageName());
-        if (recognizerOnDevice) {
+        if (recognizerOnDevice || offlineOnly) {
             intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE,
                     true);
         }
@@ -3291,6 +3564,7 @@ saveList("custom_symbols", symbols);
     }
 
     private void rememberClipboard() {
+        if (passwordField) return;
         if (!prefs.getBoolean("clip_record", true)) return;
         String current = currentClipboard();
         if (current.isEmpty() || current.length() > 500) return;

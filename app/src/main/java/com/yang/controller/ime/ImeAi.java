@@ -26,7 +26,7 @@ final class ImeAi {
     static int diagAssociations;
 
     static String diagnostics() {
-        return "YANG输入法7.2诊断 纠错候选=" + diagCorrections
+        return "YANG输入法7.4诊断 纠错候选=" + diagCorrections
                 + " 语音partial=" + diagVoicePartials
                 + " 语音修正=" + diagVoiceFixes
                 + " 面板翻页=" + diagPanelFlips
@@ -73,10 +73,17 @@ final class ImeAi {
      * 前缀覆盖，这里补相邻换位）。上限防爆。
      */
     static List<String> pinyinVariants(String input) {
+        return pinyinVariants(input, true);
+    }
+
+    /** fuzzy=false 时只做邻键/换位/重复纠错，不做
+     *  平翘舌/前后鼻音/声母混淆（模糊拼音开关）。 */
+    static List<String> pinyinVariants(String input,
+                                       boolean fuzzy) {
         Set<String> out = new LinkedHashSet<>();
         if (input == null || input.length() < 2) return new ArrayList<>(out);
         // 近音混淆（每个出现位置各生成一个）
-        for (String[] pair : FUZZY) {
+        for (String[] pair : fuzzy ? FUZZY : new String[0][]) {
             int from = 0;
             while (true) {
                 int idx = input.indexOf(pair[0], from);
@@ -113,7 +120,7 @@ final class ImeAi {
             }
         }
         // 声母混淆：音节首 n<->l, r->l, f<->h（词首与元音后）
-        for (int i = 0; i < input.length(); i++) {
+        for (int i = 0; fuzzy && i < input.length(); i++) {
             char c = input.charAt(i);
             boolean initial = i == 0
                     || "aeiouv".indexOf(input.charAt(i - 1)) >= 0;
@@ -302,6 +309,59 @@ final class ImeAi {
             }
         }
         return out;
+    }
+
+    /** 光标前文字取尾：去标点后最后4字作上下文键。 */
+    static String contextTail(String context) {
+        if (context == null) return "";
+        String t = context.replaceAll(
+                "[。？！，、,.!?;；:：\\s]+$", "");
+        int cut = Math.max(t.lastIndexOf('。'),
+                Math.max(t.lastIndexOf('？'),
+                        Math.max(t.lastIndexOf('！'),
+                                t.lastIndexOf('，'))));
+        if (cut >= 0) t = t.substring(cut + 1);
+        return t.length() > 4
+                ? t.substring(t.length() - 4) : t;
+    }
+
+    /** 表情联想（本地规则）：词->表情，无组字联想栏用。 */
+    static String emojiFor(String text) {
+        if (text == null) return "";
+        String tail = contextTail(text);
+        if (tail.contains("谢谢") || tail.contains("感谢")) return "🙏";
+        if (tail.contains("生日")) return "🎂";
+        if (tail.contains("恭喜") || tail.contains("欢迎")) return "🎉";
+        if (tail.contains("好的") || tail.contains("收到")
+                || tail.equals("OK")) return "👌";
+        if (tail.contains("手机") || tail.contains("荣耀")) return "📱";
+        if (tail.contains("优惠") || tail.contains("活动")) return "🎁";
+        if (tail.contains("早上")) return "☀️";
+        if (tail.contains("晚上")) return "🌙";
+        return "";
+    }
+
+    /** 整句预测补全：bigram 下一词 + 两步链式短语
+     *  （我想->买手机），本地规则、封顶去重。 */
+    static List<String> predictCompletion(String context) {
+        List<String> out = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (String w : nextWords(contextTail(context))) {
+            if (seen.add(w)) out.add(w);
+        }
+        List<String> chained = new ArrayList<>();
+        for (String w : out) {
+            for (String next : nextWords(w)) {
+                String phrase = w + next;
+                if (phrase.length() <= 8 && seen.add(phrase)) {
+                    chained.add(phrase);
+                }
+                if (chained.size() >= 4) break;
+            }
+            if (chained.size() >= 4) break;
+        }
+        out.addAll(chained);
+        return out.size() > 10 ? out.subList(0, 10) : out;
     }
 
     static boolean isAssociated(String last, String candidate) {
