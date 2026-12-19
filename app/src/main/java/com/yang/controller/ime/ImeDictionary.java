@@ -116,9 +116,13 @@ final class ImeDictionary {
         List<String> out = new ArrayList<>();
         if (word == null || word.length() < 2) return out;
         String lower = word.toLowerCase(java.util.Locale.ROOT);
+        // 7.1 去重：词表有重复项（about/after 等），
+        // 候选只出一条。
+        java.util.Set<String> seen = new java.util.HashSet<>();
         for (String candidate : EN_WORDS) {
             if (candidate.startsWith(lower)
-                    && !candidate.equals(lower)) {
+                    && !candidate.equals(lower)
+                    && seen.add(candidate)) {
                 out.add(candidate);
                 if (out.size() >= 8) break;
             }
@@ -581,7 +585,7 @@ final class ImeDictionary {
         p("lou", "楼 漏 搂 陋 篓"); p("lu", "路 录 陆 露 鹿 卢 炉 卤 鲁 碌");
         p("lv", "绿 律 旅 吕 屡 滤 铝"); p("luan", "乱 卵 峦 孪");
         p("lue", "略 掠"); p("lun", "论 轮 伦 沦"); p("luo", "落 罗 络 骆 萝 锣 逻 裸");
-        p("ma", "马 妈 吗 麻 骂 码 抹 玛"); p("mai", "买 卖 麦 迈 脉 埋 霾");
+        p("ma", "吗 妈 马 麻 骂 码 抹 玛"); p("mai", "买 卖 麦 迈 脉 埋 霾");
         p("man", "满 慢 漫 蛮 瞒 蔓 馒"); p("mang", "忙 芒 茫 盲 莽");
         p("mao", "毛 猫 帽 冒 茂 贸 矛 卯"); p("me", "么 麽"); p("mei", "没 美 每 梅 妹 眉 媒 霉 煤 枚");
         p("men", "们 门 闷 扪"); p("meng", "梦 猛 盟 蒙 孟 檬 萌");
@@ -796,6 +800,44 @@ final class ImeDictionary {
         p("jiezhang", "结账");
         p("duizhang", "对账");
         p("pandian", "盘点");
+
+        // 7.1 高频日常+门店补词（短句整词优先）
+        p("yitai", "一台"); p("yibu", "一部");
+        p("zhekuan", "这款"); p("nakuan", "那款");
+        p("daoshoujia", "到手价"); p("yunshanfu", "云闪付");
+        p("kuaichong", "快充"); p("shanchong", "闪充");
+        p("chaochong", "超充"); p("qijian", "旗舰");
+        p("qijianji", "旗舰机"); p("yingxiang", "影像");
+        p("huyan", "护眼"); p("zhedieping", "折叠屏");
+        p("paishe", "拍摄"); p("shoukuanma", "收款码");
+        p("fukuanma", "付款码"); p("huifang", "回访");
+        p("genjin", "跟进"); p("chengjiaojia", "成交价");
+        p("luodijia", "落地价"); p("mianxifenqi", "免息分期");
+        p("huishoujia", "回收价"); p("guobuhou", "国补后");
+        p("butiehou", "补贴后"); p("youhuihou", "优惠后");
+        p("diaohuo", "调货"); p("nahuo", "拿货");
+        p("daoshuju", "导数据"); p("tongxunlu", "通讯录");
+        p("lianxiren", "联系人"); p("duanxin", "短信");
+        p("waimai", "外卖"); p("qukuaidi", "取快递");
+        p("jikuaidi", "寄快递"); p("daojia", "到家");
+        p("shunbian", "顺便"); p("xiexienin", "谢谢您");
+        p("ninhao", "您好"); p("qingwen", "请问");
+        p("qumai", "去买"); p("maigeiwo", "卖给我");
+        p("kankan", "看看"); p("shishi", "试试");
+        p("xiangxiang", "想想"); p("dengdeng", "等等");
+        p("manmanlai", "慢慢来"); p("bieji", "别急");
+        p("baozheng", "保证");
+        p("genninshuo", "跟您说"); p("shishihua", "实话");
+        p("zuipianyi", "最便宜"); p("shengqian", "省钱");
+        p("huasuanma", "划算吗"); p("zhidemai", "值得买");
+        p("tijian", "体检"); p("dianchijiankang", "电池健康");
+        p("jiankangdu", "健康度"); p("neicunzuhe", "内存组合");
+        p("peise", "配色"); p("yanse", "颜色");
+        p("heise", "黑色"); p("baise", "白色");
+        p("lanse", "蓝色"); p("zise", "紫色");
+        p("jinse", "金色"); p("yinse", "银色");
+        p("huise", "灰色"); p("fense", "粉色");
+        p("qingse", "青色"); p("chengse", "橙色");
 
         COMPONENTS.put("氵", "江河湖海清流深浅温凉洗法注活派浪潮湿满港湾渔泪汗油酒汤池沙沉浮");
         COMPONENTS.put("木", "林森树枝根松柏梅桃李杏杨柳桥机板村材松极构枪柜架校样检");

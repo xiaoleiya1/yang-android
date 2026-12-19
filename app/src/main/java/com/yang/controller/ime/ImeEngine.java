@@ -10,7 +10,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * YANG 输入法引擎 7.0 — original native implementation.
+ * YANG 输入法引擎 7.1 — original native implementation.
  *
  * Architecture borrowed (not code) from studying rime/librime
  * (segmentor -> translator -> dictionary/user-dict), trime
@@ -352,7 +352,8 @@ final class ImeEngine {
             score += SYLLABLE_PRIOR.getOrDefault(key, 0.0)
                     / (1.0 + rank);
         }
-        // 生僻降权：词频序靠后的候选再压一档，常用词优先。
+        // 生僻降权：词频序靠后逐档下沉，常用词优先。
+        if (rank >= 5) score -= (rank - 4) * 0.14;
         if (rank >= 8) score -= (rank - 7) * 0.18;
         score += learnBonus(learning, text);
         return score;
@@ -427,13 +428,19 @@ final class ImeEngine {
             // word, a longer speculative word is much less
             // likely (hao -> 好, not 好吃; niha -> 你好).
             double exactPenalty = ImeDictionary.PINYIN
-                    .containsKey(rest) ? -2.5 : 0;
+                    .containsKey(rest) ? -4.2 : 0;
             for (String key : prefixed) {
                 double penalty = -1.5 + exactPenalty
                         - 0.4 * (key.length() - rest.length());
+                // 7.1 猜测词缺字越多越沉底：w 不出物业压我，
+                // niha->你好（缺1字）不受影响。
+                if (!SYLLABLES.contains(key)) {
+                    penalty -= 0.9 * Math.max(0,
+                            key.length() - rest.length() - 1);
+                }
                 addDictEdges(edges, key, rest.length(), 3,
                         SYLLABLES.contains(key) ? penalty
-                                : penalty + 2.0,
+                                : penalty + 0.4,
                         rest, learning);
                 if (++keys >= 8) break;
             }
@@ -478,7 +485,7 @@ final class ImeEngine {
                 if (!seen.add(word.text)) continue;
                 edges.add(new Edge(word.text, len,
                         edgeScore(word.key, word.text, word.rank,
-                                -3.5, learning),
+                                -3.0, learning),
                         word.key, firstSyllable(word.key),
                         displayForKey(word.key)));
                 if (++added >= 8) break;
@@ -490,12 +497,16 @@ final class ImeEngine {
         if (prefixed != null) {
             int keys = 0;
             double exactPenalty = SIG_KEYS.containsKey(rest)
-                    ? -2.5 : 0;
+                    ? -4.2 : 0;
             for (String key : prefixed) {
                 int sigLen = ImeDictionary.t9Signature(key)
                         .length();
                 double penalty = -1.5 + exactPenalty
                         - 0.4 * (sigLen - rest.length());
+                if (!SYLLABLES.contains(key)) {
+                    penalty -= 0.9 * Math.max(0,
+                            sigLen - rest.length() - 1);
+                }
                 addDictEdges(edges, key, rest.length(), 3,
                         SYLLABLES.contains(key) ? penalty
                                 : penalty - 2.0,
@@ -623,7 +634,8 @@ final class ImeEngine {
 
         Map<String, Candidate> byText = new LinkedHashMap<>();
         // 1) Whole-sentence best paths first (space picks #1).
-        int sentenceCap = input.length() <= 3 ? 10 : 4;
+        int sentenceCap = input.length() <= 2 ? 10
+                : input.length() == 3 ? 6 : 4;
         int sentences = 0;
         for (Path path : paths) {
             if (useFilter && !matchesFilter(path.firstSpelling,
@@ -655,7 +667,7 @@ final class ImeEngine {
         if (out.isEmpty()) {
             out.add(new Candidate(input, input.length(), -30));
         }
-        return out;
+        return dedup(out);
     }
 
     private static boolean matchesFilter(String spelling,
@@ -663,6 +675,34 @@ final class ImeEngine {
                                          String filter) {
         return filter.equals(spelling)
                 || filter.equals(firstSyllable);
+    }
+
+
+    /** 7.1 彻底去重：同字多路径（整句/分段/简拼/纠正/
+     *  联想）只保留最靠前一条，顺序不变。 */
+    static List<Candidate> dedup(List<Candidate> in) {
+        List<Candidate> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (Candidate c : in) {
+            if (c == null || c.text == null || c.text.isEmpty()) {
+                continue;
+            }
+            if (seen.add(c.text)) out.add(c);
+        }
+        return out;
+    }
+
+    /** 短输入常用直达：65/ok -> OK 置顶（整段消费）。 */
+    private static List<Candidate> withShortCommon(
+            String input, boolean t9, List<Candidate> base) {
+        String hit = null;
+        if (t9 && "65".equals(input)) hit = "OK";
+        if (!t9 && "ok".equals(input)) hit = "OK";
+        if (hit == null) return dedup(base);
+        List<Candidate> out = new ArrayList<>();
+        out.add(new Candidate(hit, input.length(), 99));
+        out.addAll(base);
+        return dedup(out);
     }
 
     // ------------------------------------------------------------ public API
@@ -673,7 +713,7 @@ final class ImeEngine {
                 learning);
         if (input == null || input.length() < 3
                 || input.length() > 18) {
-            return base;
+            return withShortCommon(input, false, base);
         }
         build();
         Set<String> existing = new HashSet<>();
@@ -700,6 +740,7 @@ final class ImeEngine {
                 if (ch >= 'a' && ch <= 'z') clean = false;
             }
             if (!clean) continue;
+            if (existing.contains(top.text)) continue;
             boolean dupCorrected = false;
             for (Candidate c : corrected) {
                 if (c.text.equals(top.text)) dupCorrected = true;
@@ -707,15 +748,27 @@ final class ImeEngine {
             if (dupCorrected) continue;
             double score = top.score - 2.5
                     + (dictWord ? 1.5 : 0);
-            // 质量门槛：非词典词的纠正必须明显优于原路径，
-            // 挡住邻键乱拼的生僻组合（所机/额欧机）。
-            if (!dictWord && score < baseTop - 1.0) continue;
-            if (dictWord && score < baseTop - 4) continue;
+            // 质量门槛 7.1：原输入本身成立（整句全汉字）时，
+            // 纠正必须明显优于原路径才出现，正常输入不被
+            // 你要/收据/雾霾类邻键候选污染；原路径含残留
+            // 字母（真打错）时放宽。zongguo->中国仍置顶。
+            boolean baseClean = !base.isEmpty();
+            if (baseClean) {
+                for (int i = 0; i < base.get(0).text.length(); i++) {
+                    char ch = base.get(0).text.charAt(i);
+                    if (ch >= 'a' && ch <= 'z'
+                            || ch >= '0' && ch <= '9') {
+                        baseClean = false;
+                    }
+                }
+            }
+            if (baseClean && score < baseTop + 1.0) continue;
+            if (!baseClean && score < baseTop - 4) continue;
             existing.add(top.text);
             corrected.add(new Candidate(top.text,
                     input.length(), score, true));
         }
-        if (corrected.isEmpty()) return base;
+        if (corrected.isEmpty()) return dedup(base);
         corrected.sort((a, b) -> Double.compare(b.score,
                 a.score));
         ImeAi.diagCorrections += corrected.size();
@@ -741,13 +794,14 @@ final class ImeEngine {
             out.addAll(corrected);
             out.addAll(base.subList(head, base.size()));
         }
-        return out;
+        return dedup(out);
     }
 
     static List<Candidate> t9Candidates(String digits,
                                         String filter,
                                         Learning learning) {
-        return assemble(digits, true, filter, learning);
+        return withShortCommon(digits, true,
+                assemble(digits, true, filter, learning));
     }
 
     /** Segmented composition display, e.g. wo'xiang'qu or

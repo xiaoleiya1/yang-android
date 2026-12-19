@@ -60,7 +60,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * YANG 输入法 7.0 — same visual spec as iOS: light grey base
+ * YANG 输入法 7.1 — same visual spec as iOS: light grey base
  * (#E9EBEF), white rounded keys, grey function keys
  * (#D3D7DE), radius 10, light shadow. Default keyboard is
  * the 9-key (T9) pad (left punctuation column, 3x3 letter
@@ -138,8 +138,8 @@ public class YangImeService extends InputMethodService {
             {"phrase", "≡", "常用语"},
             {"hand", "✎", "手写找字"},
             {"kbselect", "⌨", "键盘选择"},
-            {"num", "123", "数字符号"},
-            {"settings", "⚙", "设置"},
+            // 7.1 合并重复入口：数字符号走键盘 123 键，
+            // 设置走面板「调节」，工具栏不再重复放。
     };
     private static final String DEFAULT_TOOLS = "yang,voice,emoji,clip";
 
@@ -235,6 +235,8 @@ public class YangImeService extends InputMethodService {
     private LinearLayout voiceAltRow;
     private WaveView voiceWaveView;
     private boolean voiceShowRaw;
+    /** 用户已一键改过草稿：partial 不再覆盖。 */
+    private boolean voiceEdited;
     private boolean voiceCommitOnResult;
     private String handComponent = "";
 
@@ -807,12 +809,6 @@ public class YangImeService extends InputMethodService {
                 break;
             case "kbselect":
                 switchMode(MODE_KB_SELECT);
-                break;
-            case "num":
-                switchMode(MODE_NUM);
-                break;
-            case "settings":
-                switchMode(MODE_SETTINGS);
                 break;
             default:
                 break;
@@ -1414,15 +1410,14 @@ public class YangImeService extends InputMethodService {
         top.addView(adjust);
         pad.addView(top);
 
+        // 7.1 面板单页：第二页全是设置页/工具栏的重复
+        // 入口（设置/高度/麦克风/打开YANG/返回键盘），
+        // 已合并删除；数字符号走键盘 123 键，换打开YANG。
         String[][][] pages = {
                 {{"🎙", "语音"}, {"☺", "表情"},
                  {"⌨", "键盘选择"}, {"▦", "定制工具栏"},
                  {"▤", "剪贴板"}, {"≡", "常用语"},
-                 {"✎", "手写找字"}, {"123", "数字符号"}},
-                {{"⚙", "设置"}, {"⧉", "复制诊断"},
-                 {"⇄", "切换输入法"}, {"🎙", "麦克风权限"},
-                 {"Y", "打开 YANG"}, {"＋", "高度＋"},
-                 {"－", "高度－"}, {"⌨", "返回键盘"}},
+                 {"✎", "手写找字"}, {"Y", "打开 YANG"}},
         };
         Runnable[][] actions = {
                 {() -> { backToKeyboard(); startVoice(); },
@@ -1432,21 +1427,10 @@ public class YangImeService extends InputMethodService {
                  () -> switchMode(MODE_CLIP),
                  () -> switchMode(MODE_PHRASE),
                  () -> switchMode(MODE_HAND),
-                 () -> switchMode(MODE_NUM)},
-                {() -> switchMode(MODE_SETTINGS),
-                 this::copyDiagnostics,
-                 () -> {
-                     InputMethodManager imm = (InputMethodManager)
-                             getSystemService(INPUT_METHOD_SERVICE);
-                     if (imm != null) imm.showInputMethodPicker();
-                 },
-                 this::openAppSettings,
-                 this::openYang,
-                 () -> { adjustHeight(0.1f); },
-                 () -> { adjustHeight(-0.1f); },
-                 this::backToKeyboard},
+                 this::openYang},
         };
-        int page = Math.max(0, Math.min(1, panelPage));
+        int page = 0;
+        panelPage = 0;
         PagerLayout pager = new PagerLayout(this);
         LinearLayout grid = new LinearLayout(this);
         grid.setOrientation(LinearLayout.VERTICAL);
@@ -1463,34 +1447,7 @@ public class YangImeService extends InputMethodService {
         pager.addView(grid, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
-        // 边缘点按兜底
-        pager.addView(edgeButton("‹", page > 0,
-                () -> flipPanelPage(page - 1)),
-                edgeParams(Gravity.START));
-        pager.addView(edgeButton("›", page < 1,
-                () -> flipPanelPage(page + 1)),
-                edgeParams(Gravity.END));
         pad.addView(pager);
-        // 页点（可点）
-        LinearLayout dots = new LinearLayout(this);
-        dots.setOrientation(LinearLayout.HORIZONTAL);
-        dots.setGravity(Gravity.CENTER);
-        for (int i = 0; i < 2; i++) {
-            int target = i;
-            TextView dot = new TextView(this);
-            dot.setText(i == page ? "●" : "○");
-            dot.setTextSize(11);
-            dot.setTextColor(i == page ? inkColor()
-                    : mutedColor());
-            dot.setGravity(Gravity.CENTER);
-            dot.setPadding(Ui.dp(this, 14), Ui.dp(this, 4),
-                    Ui.dp(this, 14), Ui.dp(this, 6));
-            dot.setClickable(true);
-            dot.setFocusable(false);
-            dot.setOnClickListener(v -> flipPanelPage(target));
-            dots.addView(dot);
-        }
-        pad.addView(dots);
         return pad;
     }
 
@@ -1519,7 +1476,8 @@ public class YangImeService extends InputMethodService {
     }
 
     private void flipPanelPage(int target) {
-        int clamped = Math.max(0, Math.min(1, target));
+        // 7.1 单页面板，翻页保留为空操作兼容旧调用。
+        int clamped = 0;
         if (clamped == panelPage) return;
         int dir = clamped > panelPage ? 1 : -1;
         panelPage = clamped;
@@ -1592,7 +1550,7 @@ public class YangImeService extends InputMethodService {
             if (clipboard != null) {
                 clipboard.setPrimaryClip(ClipData.newPlainText(
                         "yang-ime", ImeAi.diagnostics()
-                                + " 版本=7.0 键盘=" + kbType
+                                + " 版本=7.1 键盘=" + kbType
                                 + " 模式=" + mode
                                 + " 面板页=" + panelPage));
             }
@@ -1949,19 +1907,11 @@ public class YangImeService extends InputMethodService {
                 () -> adjustFloat(16)));
         floating.addView(key("悬浮下移", 1.5f, KEY_WHITE,
                 () -> adjustFloat(-16)));
-        floating.addView(key("打开 YANG", 1.5f, KEY_ACCENT,
-                this::openYang));
+        // 7.1 砍冗余：打开YANG/键盘选择/定制工具栏只在
+        // 面板（及工具栏）保留一处，设置页不再重复。
         pad.addView(floating);
-        LinearLayout kb = keyRow();
-        kb.addView(key("键盘选择", 1.5f, KEY_WHITE,
-                () -> switchMode(MODE_KB_SELECT)));
-        kb.addView(key("定制工具栏", 1.5f, KEY_WHITE,
-                () -> switchMode(MODE_TOOLBAR_CUSTOM)));
-        kb.addView(key("返回键盘", 1.5f, KEY_ACCENT,
-                this::backToKeyboard));
-        pad.addView(kb);
         LinearLayout system = keyRow();
-        system.addView(key("输入法设置", 1.5f, KEY_WHITE, () -> {
+        system.addView(key("输入法设置", 1f, KEY_WHITE, () -> {
             try {
                 Intent intent = new Intent(
                         Settings.ACTION_INPUT_METHOD_SETTINGS);
@@ -1970,13 +1920,15 @@ public class YangImeService extends InputMethodService {
             } catch (Throwable ignored) {
             }
         }));
-        system.addView(key("切换输入法", 1.5f, KEY_WHITE, () -> {
+        system.addView(key("切换输入法", 1f, KEY_WHITE, () -> {
             InputMethodManager imm = (InputMethodManager)
                     getSystemService(INPUT_METHOD_SERVICE);
             if (imm != null) imm.showInputMethodPicker();
         }));
-        system.addView(key("麦克风权限", 1.5f, KEY_WHITE,
+        system.addView(key("麦克风权限", 1f, KEY_WHITE,
                 this::openAppSettings));
+        system.addView(key("返回键盘", 1f, KEY_ACCENT,
+                this::backToKeyboard));
         pad.addView(system);
         LinearLayout feel = keyRow();
         feel.addView(key("震动反馈 " + (hapticsEnabled
@@ -2010,7 +1962,8 @@ public class YangImeService extends InputMethodService {
         LinearLayout section = new LinearLayout(this);
         section.setOrientation(LinearLayout.VERTICAL);
         TextView header = new TextView(this);
-        header.setText("离线语音模型");
+        header.setText("离线语音模型（推理引擎未接入，暂用系统语音）\n"
+                + voiceModels.engineDescription());
         header.setTextSize(12);
         header.setTextColor(mutedColor());
         header.setPadding(Ui.dp(this, 6), Ui.dp(this, 10),
@@ -2266,8 +2219,8 @@ public class YangImeService extends InputMethodService {
      * commitText (return false / no connection) get hardware
      * key events for ASCII instead of silent failure.
      */
-    private void commit(String text) {
-        if (text == null || text.isEmpty()) return;
+    private boolean commit(String text) {
+        if (text == null || text.isEmpty()) return false;
         InputConnection ic = getCurrentInputConnection();
         if (ic != null) {
             ic.beginBatchEdit();
@@ -2275,15 +2228,16 @@ public class YangImeService extends InputMethodService {
             ic.endBatchEdit();
             if (ok) {
                 noteCommitted(text);
-                return;
+                return true;
             }
-            if (sendAsKeyEvents(ic, text)) return;
+            if (sendAsKeyEvents(ic, text)) return true;
             statusText = "当前输入框拒绝上屏";
             updateCandidates();
-            return;
+            return false;
         }
         statusText = "当前输入框不可用";
         updateCandidates();
+        return false;
     }
 
     private boolean sendAsKeyEvents(InputConnection ic, String text) {
@@ -2388,15 +2342,20 @@ public class YangImeService extends InputMethodService {
                 candidateRow.addView(candidateChip(candidate,
                         i == 0, () -> commitEnglish(candidate)));
             }
+            java.util.Set<String> seenEn =
+                    new java.util.HashSet<>(candidates);
             for (String fix : ImeAi.englishCorrections(
                     currentWord.toString())) {
-                if (candidates.contains(fix)) continue;
+                if (!seenEn.add(fix)) continue;
                 candidateRow.addView(candidateChip(fix + "✎",
                         false, () -> commitEnglish(fix)));
             }
         } else if (hasAssociation()) {
             status = "⌃ " + lastCommitted;
+            java.util.Set<String> seenAssoc =
+                    new java.util.HashSet<>();
             for (String word : ImeAi.nextWords(lastCommitted)) {
+                if (!seenAssoc.add(word)) continue;
                 candidateRow.addView(candidateChip(word, false,
                         () -> {
                             ImeAi.diagAssociations++;
@@ -2591,16 +2550,23 @@ public class YangImeService extends InputMethodService {
         }
         voiceAltRow.removeAllViews();
         if (!voiceShowRaw && !voiceDraft.isEmpty()) {
+            java.util.Set<String> seenChips =
+                    new java.util.HashSet<>();
             for (Map.Entry<Integer, String> e
                     : ImeAi.homophoneAlts(voiceDraft).entrySet()) {
                 int pos = e.getKey();
                 char from = voiceDraft.charAt(pos);
                 for (int i = 0; i < e.getValue().length(); i++) {
                     char to = e.getValue().charAt(i);
+                    String label = from + "→" + to;
+                    if (!seenChips.add(label + "@" + pos)) {
+                        continue;
+                    }
                     voiceAltRow.addView(voiceChip(
-                            from + "→" + to, false, () -> {
+                            label, false, () -> {
                                 voiceDraft = voiceDraft.substring(0, pos)
                                         + to + voiceDraft.substring(pos + 1);
+                                voiceEdited = true;
                                 updateVoicePreview();
                                 refreshVoiceBar();
                             }));
@@ -2625,6 +2591,7 @@ public class YangImeService extends InputMethodService {
             }
             voiceDraft = text + marks[next];
             voiceShowRaw = false;
+            voiceEdited = true;
             updateVoicePreview();
             refreshVoiceBar();
         }));
@@ -2633,6 +2600,7 @@ public class YangImeService extends InputMethodService {
             voiceRaw = "";
             voiceDraft = "";
             voiceShowRaw = false;
+            voiceEdited = false;
             if (listening) {
                 destroyRecognizer();
                 listening = false;
@@ -2650,6 +2618,7 @@ public class YangImeService extends InputMethodService {
                 clearVoicePreview();
                 voiceRaw = "";
                 voiceDraft = "";
+                voiceEdited = false;
                 updateCandidates();
             }));
         }
@@ -2681,10 +2650,6 @@ public class YangImeService extends InputMethodService {
             return;
         }
         boolean wasPreview = voicePreview;
-        voicePreview = false;
-        voiceRaw = "";
-        voiceDraft = "";
-        voiceShowRaw = false;
         if (hasBuffer()) clearBuffers();
         InputConnection ic = getCurrentInputConnection();
         boolean done = false;
@@ -2692,13 +2657,27 @@ public class YangImeService extends InputMethodService {
             ic.beginBatchEdit();
             done = ic.commitText(text, 1);
             ic.endBatchEdit();
+            if (done) noteCommitted(text);
         }
         if (!done) {
+            // 7.1 上屏失败不丢草稿：先试普通上屏，
+            // 成功才清草稿，失败保留实时条可重试。
+            voicePreview = false;
             clearVoicePreview();
-            commit(text);
-        } else {
-            noteCommitted(text);
+            done = commit(text);
         }
+        if (!done) {
+            statusText = "上屏失败，草稿已保留，可重试";
+            updateVoicePreview();
+            refreshVoiceBar();
+            updateCandidates();
+            return;
+        }
+        voicePreview = false;
+        voiceRaw = "";
+        voiceDraft = "";
+        voiceShowRaw = false;
+        voiceEdited = false;
         learnWord(text.length() <= 8 ? text : "");
         statusText = "";
         rebuildToolbar();
@@ -2792,8 +2771,9 @@ public class YangImeService extends InputMethodService {
         voiceForceRegular = false;
         voiceCommitOnResult = false;
         voiceShowRaw = false;
-        voiceRaw = "";
-        voiceDraft = "";
+        // 7.1 不预先清草稿：启动/识别失败时旧草稿保留，
+        // 新 partial/结果到达才覆盖（重说按钮显式清）。
+        voiceEdited = false;
         startVoiceInternal();
     }
 
@@ -2904,7 +2884,8 @@ public class YangImeService extends InputMethodService {
                 statusText = voiceDraft.isEmpty()
                         ? voiceErrorText(error) : "";
                 if (!voiceDraft.isEmpty()) {
-                    toast(voiceErrorText(error));
+                    toast(voiceErrorText(error)
+                            + "，草稿已保留");
                 }
                 rebuildToolbar();
                 updateCandidates();
@@ -2955,7 +2936,9 @@ public class YangImeService extends InputMethodService {
                         && !texts.get(0).trim().isEmpty()) {
                     ImeAi.diagVoicePartials++;
                     voiceRaw = texts.get(0).trim();
-                    voiceDraft = ImeAi.voiceCorrect(voiceRaw);
+                    if (!voiceEdited) {
+                        voiceDraft = ImeAi.voiceCorrect(voiceRaw);
+                    }
                     statusText = "";
                     updateVoicePreview();
                     refreshVoiceBar();

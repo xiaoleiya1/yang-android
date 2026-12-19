@@ -8,7 +8,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 本地智能层 7.0 — 纯本地规则/词频模型，无网络、不冒充云 AI。
+ * 本地智能层 7.1 — 纯本地规则/词频模型，无网络、不冒充云 AI。
  * 拼音近音混淆、QWERTY 邻键盲打、英文拼写纠错、上下文
  * bigram 联想、语音文本自动修正（去口头禅/同音搭配/
  * 自动标点/金额格式化/重复去重）。纯 Java，可离线自测。
@@ -26,7 +26,7 @@ final class ImeAi {
     static int diagAssociations;
 
     static String diagnostics() {
-        return "YANG输入法7.0诊断 纠错候选=" + diagCorrections
+        return "YANG输入法7.1诊断 纠错候选=" + diagCorrections
                 + " 语音partial=" + diagVoicePartials
                 + " 语音修正=" + diagVoiceFixes
                 + " 面板翻页=" + diagPanelFlips
@@ -123,10 +123,13 @@ final class ImeAi {
             else if (c == 'l') swap = 'n';
             else if (c == 'r') swap = 'l';
             else if (c == 'f') swap = 'h';
-            else if (c == 'h' && !(i + 1 < input.length()
-                    && input.charAt(i - 1) == 'z')) swap = 'f';
-            if (swap != 0 && !(c == 'h' && i > 0
+            // 7.1 修崩溃：i==0 时不能读 charAt(i-1)
+            // （hao/huijia 曾直接抛异常、候选消失）。
+            else if (c == 'h' && !(i > 0
                     && "zcs".indexOf(input.charAt(i - 1)) >= 0)) {
+                swap = 'f';
+            }
+            if (swap != 0) {
                 out.add(input.substring(0, i) + swap
                         + input.substring(i + 1));
             }
@@ -271,6 +274,13 @@ final class ImeAi {
         BIGRAM.put("到店", new String[]{"体验", "自提", "处理"});
         BIGRAM.put("真机", new String[]{"可以看", "体验"});
         BIGRAM.put("现货", new String[]{"有", "吗", "直接拿"});
+        BIGRAM.put("您好", new String[]{"请问", "这款有现货吗", "需要看哪款"});
+        BIGRAM.put("这款", new String[]{"多少钱", "有现货吗", "到手价多少", "续航怎么样"});
+        BIGRAM.put("到手价", new String[]{"多少", "能再优惠吗"});
+        BIGRAM.put("一台", new String[]{"多少钱", "荣耀手机", "够用了"});
+        BIGRAM.put("OK", new String[]{"的", "收到", "没问题"});
+        BIGRAM.put("云闪付", new String[]{"付款", "办理国补"});
+        BIGRAM.put("快充", new String[]{"多少瓦", "充满要多久"});
     }
 
     /** 无组字时下一词联想：先整词匹配，再末两字/末字。 */
@@ -285,7 +295,11 @@ final class ImeAi {
             hit = BIGRAM.get(last.substring(last.length() - 1));
         }
         if (hit != null) {
-            for (String w : hit) out.add(w);
+            // 7.1 联想去重
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (String w : hit) {
+                if (seen.add(w)) out.add(w);
+            }
         }
         return out;
     }
@@ -314,6 +328,24 @@ final class ImeAi {
             {"贴莫", "贴膜"}, {"手机壳壳", "手机壳"},
             {"门点", "门店"}, {"店长长", "店长"},
             {"再见见", "再见"}, {"谢谢谢", "谢谢"},
+            // 7.1 门店同音加强
+            {"云善付", "云闪付"}, {"云闪福", "云闪付"},
+            {"一旧换新", "以旧换新"}, {"以旧换心", "以旧换新"},
+            {"钢化莫", "钢化膜"}, {"刚化膜", "钢化膜"},
+            {"冲电器", "充电器"}, {"保护克", "保护壳"},
+            {"旗舰鸡", "旗舰机"}, {"真鸡", "真机"},
+            {"样鸡", "样机"}, {"现或", "现货"}, {"现获", "现货"},
+            {"库村", "库存"}, {"酷存", "库存"},
+            {"到手家", "到手价"}, {"免西", "免息"},
+            {"免吸", "免息"}, {"月工", "月供"}, {"月共", "月供"},
+            {"言保", "延保"}, {"严保", "延保"},
+            {"碎屏线", "碎屏险"}, {"碎屏先", "碎屏险"},
+            {"内寸", "内存"}, {"像数", "像素"}, {"象素", "像素"},
+            {"摄象头", "摄像头"}, {"快冲", "快充"},
+            {"闪冲", "闪充"}, {"平果手机", "苹果手机"},
+            {"荣要手机", "荣耀手机"}, {"华伟手机", "华为手机"},
+            {"多少米", "多少钱"}, {"有没有现货货", "有没有现货"},
+            {"分期付款款", "分期付款"}, {"保修期期", "保修期"},
     };
 
     private static final Map<Character, String> HOMOPHONE_ALT =
@@ -362,7 +394,17 @@ final class ImeAi {
         if (text == null) return out;
         for (int i = 0; i < text.length() && out.size() < 6; i++) {
             String alt = HOMOPHONE_ALT.get(text.charAt(i));
-            if (alt != null) out.put(i, alt);
+            if (alt == null) continue;
+            // 7.1 备选字去重且不含原字
+            StringBuilder clean = new StringBuilder();
+            for (int j = 0; j < alt.length(); j++) {
+                char a = alt.charAt(j);
+                if (a != text.charAt(i)
+                        && clean.indexOf(String.valueOf(a)) < 0) {
+                    clean.append(a);
+                }
+            }
+            if (clean.length() > 0) out.put(i, clean.toString());
         }
         return out;
     }
@@ -461,16 +503,36 @@ final class ImeAi {
         if (raw == null) return "";
         String text = raw.trim().replaceAll("\\s+", "");
         if (text.isEmpty()) return "";
+        // 半角标点转全角、重复标点去重
+        text = text.replace(",", "，").replace("?", "？")
+                .replace("!", "！").replace(";", "；");
+        text = text.replaceAll("([，。？！；])\\1+", "$1");
         // 去口头禅（句首/句中填充词）
-        text = text.replaceAll("^(嗯+|啊+|额+|呃+|那个|就是说|你知道吗|然后呢)+", "");
+        text = text.replaceAll("^(嗯+|啊+|额+|呃+|那个|这个那个|就是说|你知道吗|然后呢|对了那个)+", "");
         text = text.replace("就是说", "").replace("你知道吗", "");
-        text = text.replaceAll("嗯(?=[^嗯])", "");
+        text = text.replaceAll("(嗯+|额+|呃+)(?=[^嗯额呃])", "");
         // 同音搭配修正
         for (String[] fix : HOMOPHONE_FIX) {
             text = text.replace(fix[0], fix[1]);
         }
-        // 重复去重：代词叠字 + 长片段重复
+        // 首富+金额 -> 首付（门店语境）
+        text = text.replaceAll("首富(?=[零一二三四五六七八九十两0-9])",
+                "首付");
+        // 重复去重：代词叠字 + 常用词叠说 + 长片段重复
+        // （看看/谢谢/妈妈等正常叠词不在名单内，不误伤）
         text = text.replaceAll("([我你他她这那就都还也])\\1+", "$1");
+        text = text.replaceAll("的的+", "的")
+                .replaceAll("是是+", "是");
+        String[] repeatWords = {"手机", "这个", "那个", "我们",
+                "你们", "他们", "荣耀", "门店", "客户", "价格",
+                "优惠", "库存", "现货", "国补", "补贴", "分期",
+                "保修", "屏幕", "电池", "微信", "支付宝",
+                "多少钱", "到手价", "云闪付", "以旧换新"};
+        for (String w : repeatWords) {
+            while (text.contains(w + w)) {
+                text = text.replace(w + w, w);
+            }
+        }
         for (int len = 4; len >= 3; len--) {
             StringBuilder sb = new StringBuilder();
             int i = 0;
@@ -490,22 +552,30 @@ final class ImeAi {
         // 句尾语气词
         text = text.replaceAll("(啊|呀|啦|嘛)+([。？！?!.]*)$", "$2");
         text = formatAmounts(text);
-        // 自动标点：疑问句尾 ？，陈述 。
-        boolean hasEnd = text.matches(".*[。？！?!.]$");
+        // 分句逗号：连接词/金额分句前（首付/月供）
+        text = text.replaceAll(
+                "(?<=[^，。？！；])(但是|所以|因为|然后|不过)",
+                "，$1");
+        text = text.replaceAll(
+                "(?<=[0-9块元])(首付|月供)", "，$1");
+        text = text.replaceAll(
+                "(?<=[息期价])(首付|月供)(?=[0-9零一二三四五六七八九十两])",
+                "，$1");
+        // 自动标点：疑问 ？，陈述 。
+        boolean hasEnd = text.matches(".*[。？！]$");
         if (!hasEnd && text.length() >= 2) {
-            if (text.matches(".*(吗|呢|么|多少|有没有|能不能|可以吗)$")
+            if (text.matches(".*(吗|呢|么|多少|有没有|能不能|可以吗|是不是|好不好|行不行|什么时候|哪里|哪儿)$")
                     || text.contains("多少钱")
+                    || text.contains("几点")
+                    || text.contains("有没有")
                     || text.startsWith("请问")) {
                 text += "？";
             } else {
                 text += "。";
             }
         }
-        // 长句连接词前加逗号
-        if (text.length() > 14) {
-            text = text.replaceAll("(?<=[^，。？！])(但是|所以|因为|然后)",
-                    "，$1");
-        }
+        text = text.replaceAll("([，。？！；])\\1+", "$1")
+                .replace("，。", "。").replace("，？", "？");
         if (!text.equals(raw.trim())) diagVoiceFixes++;
         return text;
     }
