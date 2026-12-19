@@ -8,7 +8,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 本地智能层 6.4 — 纯本地规则/词频模型，无网络、不冒充云 AI。
+ * 本地智能层 7.0 — 纯本地规则/词频模型，无网络、不冒充云 AI。
  * 拼音近音混淆、QWERTY 邻键盲打、英文拼写纠错、上下文
  * bigram 联想、语音文本自动修正（去口头禅/同音搭配/
  * 自动标点/金额格式化/重复去重）。纯 Java，可离线自测。
@@ -26,7 +26,7 @@ final class ImeAi {
     static int diagAssociations;
 
     static String diagnostics() {
-        return "YANG输入法6.4诊断 纠错候选=" + diagCorrections
+        return "YANG输入法7.0诊断 纠错候选=" + diagCorrections
                 + " 语音partial=" + diagVoicePartials
                 + " 语音修正=" + diagVoiceFixes
                 + " 面板翻页=" + diagPanelFlips

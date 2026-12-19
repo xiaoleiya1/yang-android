@@ -59,7 +59,7 @@ import java.net.URL;
  */
 public final class UpdateChecker {
 
-    private static final String BASE = "https://113.44.75.227";
+    private static final String BASE = Net.BASE;
     private static final String UPDATE_FILE = "yang-update.apk";
     private static final long AUTO_COOLDOWN_MS = 6 * 60 * 60 * 1000L;
     private static final long PERIODIC_MS = 6 * 60 * 60 * 1000L;
@@ -108,6 +108,32 @@ public final class UpdateChecker {
         return cached;
     }
 
+    // One channel fetch for launch + periodic checks (7.0),
+    // cached 30 min in memory: re-opening the app does not
+    // re-hit the channel every time.
+    private static volatile JSONObject cachedChannel;
+    private static volatile long cachedChannelAt;
+
+    private static JSONObject fetchChannel() {
+        JSONObject cached = cachedChannel;
+        if (cached != null && System.currentTimeMillis()
+                - cachedChannelAt < 30 * 60 * 1000L) {
+            return cached;
+        }
+        try {
+            Net.Resp resp = Net.get(
+                    "/api/update/android-controller",
+                    null, 8000, 8000);
+            if (!resp.ok()) return null;
+            JSONObject json = resp.json();
+            cachedChannel = json;
+            cachedChannelAt = System.currentTimeMillis();
+            return json;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     /** True when the last check found a newer version. */
     public static boolean hasUpdate() {
         return !latestAvailable.isEmpty();
@@ -151,19 +177,7 @@ public final class UpdateChecker {
         prefs.edit().putLong("periodic_checked_at", now).apply();
         checking = true;
         new Thread(() -> {
-            JSONObject result = null;
-            try {
-                HttpURLConnection conn = (HttpURLConnection)
-                        new URL(BASE + "/api/update/android-controller")
-                                .openConnection();
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(8000);
-                try (InputStream in = conn.getInputStream()) {
-                    result = new JSONObject(new String(in.readAllBytes(),
-                            java.nio.charset.StandardCharsets.UTF_8));
-                }
-            } catch (Exception ignored) {
-            }
+            JSONObject result = fetchChannel();
             checking = false;
             if (result == null) return;
             String latest = result.optString("version");
@@ -271,20 +285,7 @@ public final class UpdateChecker {
         if (onResult != null) dotListeners.add(onResult);
         if (!silent) statusText = "正在检查…";
         new Thread(() -> {
-            JSONObject json = null;
-            try {
-                HttpURLConnection conn = (HttpURLConnection)
-                        new URL(BASE + "/api/update/android-controller")
-                                .openConnection();
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(8000);
-                try (InputStream in = conn.getInputStream()) {
-                    String body = new String(in.readAllBytes(),
-                            java.nio.charset.StandardCharsets.UTF_8);
-                    json = new JSONObject(body);
-                }
-            } catch (Exception ignored) {
-            }
+            JSONObject json = fetchChannel();
             final JSONObject result = json;
             activity.runOnUiThread(() -> {
                 checking = false;
@@ -434,9 +435,7 @@ public final class UpdateChecker {
         File apk = new File(dir, UPDATE_FILE);
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(30000);
+            conn = Net.open(url, 10000, 30000);
             if (conn.getResponseCode() != 200) return null;
             // Redirects must stay on our own server.
             if (!conn.getURL().toString().startsWith(BASE + "/")) {

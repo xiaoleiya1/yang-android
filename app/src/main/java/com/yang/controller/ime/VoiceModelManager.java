@@ -1,5 +1,7 @@
 package com.yang.controller.ime;
 
+import com.yang.controller.Net;
+
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Handler;
@@ -94,7 +96,7 @@ public final class VoiceModelManager {
 
     private static final Spec SENSEVOICE = new Spec(
             ID_SENSEVOICE, "SenseVoice 高质量",
-            "约230MB·准确率最高·中英日韩粤·说完出字带标点",
+            "约 230 MB · 准确率最高",
             239_549_735L,
             new FileSpec[]{
                     new FileSpec("model.int8.onnx",
@@ -111,7 +113,7 @@ public final class VoiceModelManager {
 
     private static final Spec ZIPFORMER = new Spec(
             ID_ZIPFORMER, "Zipformer 极速",
-            "约27MB·流式边说边出字·纯中文·省空间",
+            "约 27 MB · 流式边说边出字",
             26_800_000L,
             new FileSpec[]{
                     new FileSpec("model.int8.onnx",
@@ -237,7 +239,7 @@ public final class VoiceModelManager {
                     ? " " + busyPercent + "%" : "");
         }
         if (isReady(id)) {
-            return "已就绪·" + formatBytes(usedBytes(id));
+            return "已就绪 · " + formatBytes(usedBytes(id));
         }
         return "未下载";
     }
@@ -253,9 +255,9 @@ public final class VoiceModelManager {
             return RUNTIME_LINKED
                     ? "离线语音·" + spec(id).title
                     : spec(id).title
-                            + "模型已就绪·推理引擎待接入，暂用系统语音";
+                            + "模型已就绪 · 推理引擎待接入，暂用系统语音";
         }
-        return "未下载离线模型·系统语音兜底";
+        return "未下载离线模型 · 系统语音兜底";
     }
 
     private JSONObject loadManifest(String id) {
@@ -396,12 +398,8 @@ public final class VoiceModelManager {
     private void downloadFile(String urlText, File part,
                               long baseBytes, long totalBytes)
             throws Exception {
-        HttpURLConnection conn = (HttpURLConnection)
-                new URL(urlText).openConnection();
-        conn.setConnectTimeout(30_000);
-        conn.setReadTimeout(60_000);
+        HttpURLConnection conn = Net.open(urlText, 30_000, 60_000);
         conn.setInstanceFollowRedirects(true);
-        conn.setRequestProperty("User-Agent", "YANG-IME");
         try {
             int code = conn.getResponseCode();
             if (code != HttpURLConnection.HTTP_OK) {

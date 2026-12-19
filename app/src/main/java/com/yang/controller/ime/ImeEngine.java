@@ -10,7 +10,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * YANG 输入法引擎 6.4 — original native implementation.
+ * YANG 输入法引擎 7.0 — original native implementation.
  *
  * Architecture borrowed (not code) from studying rime/librime
  * (segmentor -> translator -> dictionary/user-dict), trime

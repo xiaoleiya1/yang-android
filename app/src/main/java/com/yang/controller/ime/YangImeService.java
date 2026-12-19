@@ -60,7 +60,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * YANG 输入法 6.4 — same visual spec as iOS: light grey base
+ * YANG 输入法 7.0 — same visual spec as iOS: light grey base
  * (#E9EBEF), white rounded keys, grey function keys
  * (#D3D7DE), radius 10, light shadow. Default keyboard is
  * the 9-key (T9) pad (left punctuation column, 3x3 letter
@@ -1385,7 +1385,7 @@ public class YangImeService extends InputMethodService {
 
     /**
      * 工具面板两页。6.3 只有一页且无任何翻页手势，所以
-     * 左右滑不动。6.4: PagerLayout 在父层拦截横滑
+     * 左右滑不动。7.0: PagerLayout 在父层拦截横滑
      * （子卡片 clickable 会吃掉触摸，普通 OnTouchListener
      * 收不到），页点可点，左右边缘 ‹ › 点按兜底。
      */
@@ -1592,7 +1592,7 @@ public class YangImeService extends InputMethodService {
             if (clipboard != null) {
                 clipboard.setPrimaryClip(ClipData.newPlainText(
                         "yang-ime", ImeAi.diagnostics()
-                                + " 版本=6.4 键盘=" + kbType
+                                + " 版本=7.0 键盘=" + kbType
                                 + " 模式=" + mode
                                 + " 面板页=" + panelPage));
             }

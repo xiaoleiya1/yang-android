@@ -1,5 +1,7 @@
 package com.yang.controller.controlled;
 
+import com.yang.controller.Net;
+
 import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.Intent;
@@ -41,23 +43,8 @@ final class StatusReporter {
             try {
                 String token = ControlledStore.token(app);
                 if (token == null || token.isEmpty()) return;
-                JSONObject body = collect(app);
-                HttpURLConnection conn = (HttpURLConnection)
-                        new URL("https://113.44.75.227/api/android/status")
-                                .openConnection();
-                conn.setRequestMethod("POST");
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(8000);
-                conn.setRequestProperty("Authorization",
-                        "Bearer " + token);
-                conn.setRequestProperty("content-type",
-                        "application/json");
-                conn.setDoOutput(true);
-                try (OutputStream out = conn.getOutputStream()) {
-                    out.write(body.toString()
-                            .getBytes(StandardCharsets.UTF_8));
-                }
-                Forwarder.drain(conn, conn.getResponseCode());
+                Net.post("/api/android/status", token,
+                        collect(app), 8000, 8000);
             } catch (Throwable ignored) {
             }
         });

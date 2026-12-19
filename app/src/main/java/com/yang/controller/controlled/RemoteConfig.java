@@ -1,5 +1,7 @@
 package com.yang.controller.controlled;
 
+import com.yang.controller.Net;
+
 import android.content.Context;
 import org.json.JSONObject;
 import java.io.BufferedReader;
@@ -34,9 +36,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *  any local editing entry. */
 final class RemoteConfig {
     static final String CONFIG_ENDPOINT =
-            "https://113.44.75.227/api/android/config";
+            Net.BASE + "/api/android/config";
     private static final String APPLIED_ENDPOINT =
-            "https://113.44.75.227/api/android/config/applied";
+            Net.BASE + "/api/android/config/applied";
 
     private static final AtomicBoolean STARTED = new AtomicBoolean(false);
     /** One fetch at a time: revival paths call start() often,
@@ -172,25 +174,18 @@ final class RemoteConfig {
     /** @return the config body, or null on any failure (401
      *  also clears the dead token, surfacing 未配对). */
     private static JSONObject getConfig(Context context, String token) {
-        HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection)
-                    new URL(CONFIG_ENDPOINT).openConnection();
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("Authorization", "Bearer " + token);
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(10000);
-            int status = conn.getResponseCode();
-            if (status == 401) {
+            Net.Resp resp = Net.get(CONFIG_ENDPOINT, token,
+                    10000, 10000);
+            if (resp.status == 401) {
                 ControlledStore.clearTokenExpired(context);
                 return null;
             }
-            if (status != 200) return null;
-            return new JSONObject(readFully(conn.getInputStream()));
+            if (resp.status != 200) return null;
+            return resp.json();
         } catch (Exception ignored) {
             return null;
         }
-        // 5.2: keep-alive pool (body fully read).
     }
 
     /** Receipt the applied updated_at once per config version.
@@ -206,50 +201,20 @@ final class RemoteConfig {
                                 context)) {
             return;
         }
-        HttpURLConnection conn = null;
         try {
             JSONObject payload = new JSONObject();
             payload.put("applied_updated_at", appliedUpdatedAt);
             payload.put("applied_at", System.currentTimeMillis());
-            conn = (HttpURLConnection)
-                    new URL(APPLIED_ENDPOINT).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setRequestProperty("Content-Type",
-                    "application/json");
-            conn.setRequestProperty("Authorization",
-                    "Bearer " + token);
-            conn.setConnectTimeout(10000);
-            conn.setReadTimeout(10000);
-            conn.setDoOutput(true);
-            try (OutputStream out = conn.getOutputStream()) {
-                out.write(payload.toString()
-                        .getBytes(StandardCharsets.UTF_8));
-            }
-            int status = conn.getResponseCode();
-            Forwarder.drain(conn, status);
-            if (status == 200) {
+            Net.Resp resp = Net.post(APPLIED_ENDPOINT, token,
+                    payload, 10000, 10000);
+            if (resp.status == 200) {
                 ControlledStore.setConfigAckedUpdatedAt(
                         context, appliedUpdatedAt);
-            } else if (status == 401) {
+            } else if (resp.status == 401) {
                 ControlledStore.clearTokenExpired(context);
             }
-            // Other statuses (e.g. the endpoint not being live
-            // yet): leave the ack unrecorded and retry next
-            // poll; forwarding is unaffected either way.
         } catch (Exception ignored) {
         }
-        // 5.2: keep-alive pool (body drained above).
     }
 
-    private static String readFully(InputStream in) throws Exception {
-        StringBuilder body = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(in, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                body.append(line);
-            }
-        }
-        return body.toString();
-    }
 }

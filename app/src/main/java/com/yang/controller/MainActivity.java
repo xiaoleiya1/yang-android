@@ -118,7 +118,6 @@ public class MainActivity extends Activity {
     private boolean screenOn = true;
     private boolean screenLocked;
     private String channel = "";
-    private String networkLine = "未连接";
     private String lanIp = "";
     private String lanClient = "";
     private int batteryPct = -1;
@@ -491,49 +490,8 @@ public class MainActivity extends Activity {
 
 
     private long lastRx, lastTx, lastTrafficAt;
-    private boolean networkOnline() {
-        return !"未连接".equals(networkLine);
-    }
-
-    /** ConnectivityManager IPC; called once per collect()
-     *  (5.2) instead of 2-3x per page build. */
-    private String readNetworkLine() {
-        try {
-            ConnectivityManager manager = (ConnectivityManager)
-                    getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (manager == null) return "未连接";
-            NetworkCapabilities caps = manager
-                    .getNetworkCapabilities(manager.getActiveNetwork());
-            if (caps == null) return "未连接";
-            if (caps.hasTransport(
-                    NetworkCapabilities.TRANSPORT_WIFI)) {
-                return "Wi-Fi";
-            }
-            if (caps.hasTransport(
-                    NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                return "移动数据";
-            }
-            return "已连接";
-        } catch (Throwable e) {
-            return "未连接";
-        }
-    }
 
 
-    private View statusRow(String label, boolean on, String value) {
-        LinearLayout row = row();
-        row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
-        row.addView(on ? neutralDot() : dot(false));
-        TextView name = Ui.title(this, label);
-        name.setTextSize(15);
-        name.setPadding(Ui.dp(this, 10), 0, 0, 0);
-        row.addView(name, weight());
-        TextView state = Ui.sub(this, value);
-        state.setTextSize(13);
-        if (on) state.setTextColor(Ui.accent(this));
-        row.addView(state);
-        return row;
-    }
 
     /**
      * 软件配对 row: 已配对, or the automatic 4-digit code in

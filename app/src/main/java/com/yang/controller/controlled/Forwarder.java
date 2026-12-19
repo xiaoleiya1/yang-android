@@ -1,5 +1,7 @@
 package com.yang.controller.controlled;
 
+import com.yang.controller.Net;
+
 import android.content.Context;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -25,10 +27,10 @@ import java.util.concurrent.TimeUnit;
  *  the first failure, so a backlog of stale pushes (each up to a
  *  network timeout) can never delay fresh news. */
 final class Forwarder {
-    static final String PUSH_ENDPOINT = "https://113.44.75.227/api/push/send";
+    static final String PUSH_ENDPOINT = Net.BASE + "/api/push/send";
     static final String ICON_UPLOAD_ENDPOINT =
-            "https://113.44.75.227/api/icons/upload";
-    static final String ICON_BASE = "https://113.44.75.227/api/icons/";
+            Net.BASE + "/api/icons/upload";
+    static final String ICON_BASE = Net.BASE + "/api/icons/";
 
     /** Bounded: a notification storm must not pile unbounded
      *  avatar bytes in memory. Overflow goes straight to the
@@ -323,90 +325,33 @@ final class Forwarder {
     private static JSONObject postJson(String endpoint,
                                        JSONObject payload,
                                        String token) {
-        HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection)
-                    new URL(endpoint).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setRequestProperty("Content-Type",
-                    "application/json");
-            conn.setRequestProperty("Authorization",
-                    "Bearer " + token);
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(8000);
-            conn.setDoOutput(true);
-            try (OutputStream out = conn.getOutputStream()) {
-                out.write(payload.toString()
-                        .getBytes(StandardCharsets.UTF_8));
-            }
-            int status = conn.getResponseCode();
-            JSONObject answer = new JSONObject();
-            try {
-                java.io.InputStream in = status >= 400
-                        ? conn.getErrorStream()
-                        : conn.getInputStream();
-                if (in != null) {
-                    StringBuilder body = new StringBuilder();
-                    byte[] buf = new byte[4096];
-                    int n;
-                    while ((n = in.read(buf)) > 0
-                            && body.length() < 65536) {
-                        body.append(new String(buf, 0, n,
-                                StandardCharsets.UTF_8));
-                    }
-                    in.close();
-                    if (body.length() > 0) {
-                        answer = new JSONObject(body.toString());
-                    }
-                }
-            } catch (Exception ignored) {
-                // Status alone still settles the delivery.
-            }
-            answer.put("_http_status", status);
+            Net.Resp resp = Net.post(endpoint, token, payload,
+                    5000, 8000);
+            JSONObject answer = resp.jsonOrNull();
+            if (answer == null) answer = new JSONObject();
+            answer.put("_http_status", resp.status);
             return answer;
         } catch (Exception ignored) {
             return null;
         }
-        // 5.2: no disconnect() — the body is fully read, so
-        // the socket returns to the keep-alive pool and the
-        // next push skips the TLS handshake.
     }
 
     /** POSTs JSON with the pairing token; returns the HTTP status code. */
     static int post(String endpoint, JSONObject payload, String token)
             throws Exception {
-        HttpURLConnection conn = (HttpURLConnection)
-                new URL(endpoint).openConnection();
-        conn.setRequestMethod("POST");
-        conn.setRequestProperty("Content-Type", "application/json");
-        conn.setRequestProperty("Authorization", "Bearer " + token);
-        conn.setConnectTimeout(5000);
-        conn.setReadTimeout(8000);
-        conn.setDoOutput(true);
-        try (OutputStream out = conn.getOutputStream()) {
-            out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
-        }
-        int status = conn.getResponseCode();
-        drain(conn, status);
-        return status;
+        return Net.post(endpoint, token, payload, 5000, 8000)
+                .status;
     }
 
-    /** Read a small response body to EOF so the connection
-     *  can be reused from the keep-alive pool. */
+    /** Kept for callers holding a raw connection; Net
+     *  responses are already drained. */
     static void drain(HttpURLConnection conn, int status) {
         try {
             java.io.InputStream in = status >= 400
                     ? conn.getErrorStream()
                     : conn.getInputStream();
-            if (in == null) return;
-            byte[] buf = new byte[2048];
-            int total = 0;
-            int n;
-            while (total < 65536
-                    && (n = in.read(buf)) > 0) {
-                total += n;
-            }
-            in.close();
+            if (in != null) Net.readCapped(in, 65536);
         } catch (Exception ignored) {
         }
     }

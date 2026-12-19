@@ -1,5 +1,7 @@
 package com.yang.controller.controlled;
 
+import com.yang.controller.Net;
+
 import android.accessibilityservice.AccessibilityService;
 import android.app.KeyguardManager;
 import android.content.ClipData;
@@ -122,9 +124,9 @@ import java.util.regex.Pattern;
  *  （见 text），没有任意 shell 入口。 */
 final class AgentControl {
     private static final String PENDING_ENDPOINT =
-            "https://113.44.75.227/api/agent/pending?wait=25";
+            Net.BASE + "/api/agent/pending?wait=25";
     private static final String RESULT_ENDPOINT =
-            "https://113.44.75.227/api/agent/result";
+            Net.BASE + "/api/agent/result";
     private static final Pattern PACKAGE_PATTERN = Pattern.compile(
             "^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$");
     private static final Pattern COMPONENT_PATTERN = Pattern.compile(
@@ -239,6 +241,8 @@ final class AgentControl {
             case "diagnostics": return "诊断";
             case "list_apps": return "读取软件";
             case "get_config": return "读取配置";
+            case "clipboard_set": return "写入剪贴板";
+            case "clipboard_get": return "读取剪贴板";
             default: return "指令";
         }
     }
@@ -438,41 +442,30 @@ final class AgentControl {
      *  (401 also clears the dead token, as RemoteConfig does).
      *  Read timeout exceeds the server's 25s hold. */
     private static JSONObject fetchPending(Context context, String token) {
-        HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection)
-                    new URL(PENDING_ENDPOINT).openConnection();
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("Authorization", "Bearer " + token);
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(35000);
-            int status = conn.getResponseCode();
-            if (status == 401) {
+            Net.Resp resp = Net.getNoRetry(PENDING_ENDPOINT,
+                    token, 5000, 35000);
+            if (resp.status == 401) {
                 lastPollReason = "配对已失效，请重新配对";
                 ControlledStore.clearTokenExpired(context);
                 return null;
             }
-            if (status != 200) {
-                lastPollReason = "服务器异常（" + status
+            if (resp.status != 200) {
+                lastPollReason = "服务器异常（" + resp.status
                         + "），正在重试";
                 return null;
             }
-            JSONObject body = new JSONObject(
-                    readFully(conn.getInputStream()));
+            JSONObject body = resp.json();
             lastPollReason = "";
             return body;
         } catch (Exception failure) {
-            lastPollReason = failure
-                    instanceof java.net.UnknownHostException
-                    || failure instanceof java.net.ConnectException
-                    || failure instanceof java.net.SocketTimeoutException
+            lastPollReason = Net.friendly(failure)
+                    .contains("超时")
+                    || Net.friendly(failure).contains("连不上")
                     ? "网络不可达，正在重试"
                     : "连接失败，正在重试";
             return null;
         }
-        // 5.2: body fully read; no disconnect() so the socket
-        // returns to the keep-alive pool (no TLS handshake
-        // on the next request).
     }
 
     /** POSTs the result, retrying briefly on network failure.
@@ -481,35 +474,16 @@ final class AgentControl {
     private static boolean postResult(Context context, String token,
                                       JSONObject payload) {
         for (int attempt = 0; attempt < 3; attempt++) {
-            HttpURLConnection conn = null;
             try {
-                conn = (HttpURLConnection)
-                        new URL(RESULT_ENDPOINT).openConnection();
-                conn.setRequestMethod("POST");
-                conn.setRequestProperty("Content-Type",
-                        "application/json");
-                conn.setRequestProperty("Authorization",
-                        "Bearer " + token);
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(15000);
-                conn.setDoOutput(true);
-                try (OutputStream out = conn.getOutputStream()) {
-                    out.write(payload.toString()
-                            .getBytes(StandardCharsets.UTF_8));
-                }
-                int status = conn.getResponseCode();
-                Forwarder.drain(conn, status);
+                int status = Net.post(RESULT_ENDPOINT, token,
+                        payload, 5000, 15000).status;
                 if (status == 200) return true;
                 if (status == 401) {
                     ControlledStore.clearTokenExpired(context);
                     return true;
                 }
             } catch (Exception ignored) {
-                // Retry below; if all attempts fail the cached
-                // payload is re-posted on redelivery (see poll).
             }
-            // 5.2: drained above; keep-alive pool, no
-            // disconnect (next command result reuses it).
             if (attempt < 2) {
                 try {
                     Thread.sleep(1000);
@@ -522,17 +496,6 @@ final class AgentControl {
         return false;
     }
 
-    private static String readFully(InputStream in) throws Exception {
-        StringBuilder body = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(in, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) {
-                body.append(line);
-            }
-        }
-        return body.toString();
-    }
 
     // ------------------------------------------------------------ params
     // Fields may sit flat on the command/step or nested under
@@ -843,6 +806,8 @@ final class AgentControl {
             case "diagnostics":
             case "list_apps":
             case "get_config":
+            case "clipboard_set":
+            case "clipboard_get":
             case "wait":
                 return true;
             case "key": {
@@ -1210,12 +1175,111 @@ final class AgentControl {
                 outcome.json = Diagnostics.configJson(context);
                 outcome.text = "已读取配置";
                 break;
+            case "clipboard_set": {
+                String text = str(step, "text");
+                if (text.isEmpty()) {
+                    throw new Fail("剪贴板内容为空");
+                }
+                if (text.length() > 20000) {
+                    throw new Fail("剪贴板内容太长（上限 20000 字）");
+                }
+                if (!setClipboard(context, text)) {
+                    throw new Fail("写入安卓剪贴板失败，"
+                            + "请打开 YANG 后重试");
+                }
+                JSONObject result = new JSONObject();
+                result.put("chars", text.length());
+                outcome.json = result;
+                outcome.text = "已写入剪贴板（"
+                        + text.length() + " 字）";
+                break;
+            }
+            case "clipboard_get": {
+                String text = getClipboard(context);
+                JSONObject result = new JSONObject();
+                result.put("text", text);
+                result.put("chars", text.length());
+                outcome.json = result;
+                outcome.text = text.isEmpty()
+                        ? "安卓剪贴板是空的"
+                        : "已读取剪贴板（" + text.length() + " 字）";
+                break;
+            }
             case "batch":
                 return executeBatch(context, step);
             default:
                 throw new Fail("不支持的指令类型");
         }
         return outcome;
+    }
+
+    /** 跨端剪贴板 (7.0): real system clipboard, main thread.
+     *  Android may restrict background clipboard access when
+     *  YANG is not the current input method / foreground —
+     *  callers surface that instead of pretending. */
+    private static boolean setClipboard(Context context,
+                                        String text) {
+        final boolean[] ok = {false};
+        runOnMain(() -> {
+            try {
+                android.content.ClipboardManager cm =
+                        (android.content.ClipboardManager)
+                                context.getSystemService(
+                                        Context.CLIPBOARD_SERVICE);
+                if (cm == null) return;
+                cm.setPrimaryClip(android.content.ClipData
+                        .newPlainText("YANG", text));
+                ok[0] = true;
+            } catch (Throwable ignored) {
+            }
+        });
+        return ok[0];
+    }
+
+    private static String getClipboard(Context context) {
+        final String[] out = {""};
+        runOnMain(() -> {
+            try {
+                android.content.ClipboardManager cm =
+                        (android.content.ClipboardManager)
+                                context.getSystemService(
+                                        Context.CLIPBOARD_SERVICE);
+                if (cm == null || !cm.hasPrimaryClip()) return;
+                android.content.ClipData clip =
+                        cm.getPrimaryClip();
+                if (clip == null || clip.getItemCount() == 0) {
+                    return;
+                }
+                CharSequence text = clip.getItemAt(0)
+                        .coerceToText(context);
+                out[0] = text == null ? "" : text.toString();
+            } catch (Throwable ignored) {
+            }
+        });
+        return out[0];
+    }
+
+    private static void runOnMain(Runnable task) {
+        if (android.os.Looper.myLooper()
+                == android.os.Looper.getMainLooper()) {
+            task.run();
+            return;
+        }
+        java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(1);
+        new android.os.Handler(
+                android.os.Looper.getMainLooper()).post(() -> {
+            try {
+                task.run();
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(3, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /** batch: steps run back-to-back locally (no inter-step
@@ -2364,10 +2428,7 @@ final class AgentControl {
             throws Exception {
         HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(url)
-                    .openConnection();
-            conn.setConnectTimeout(15000);
-            conn.setReadTimeout(60000);
+            conn = Net.open(url, 15000, 60000);
             conn.setInstanceFollowRedirects(true);
             int status = conn.getResponseCode();
             if (status < 200 || status >= 300) {

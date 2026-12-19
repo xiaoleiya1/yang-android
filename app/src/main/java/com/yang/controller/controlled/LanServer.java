@@ -1,5 +1,7 @@
 package com.yang.controller.controlled;
 
+import com.yang.controller.Net;
+
 import android.content.Context;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
@@ -76,7 +78,7 @@ final class LanServer {
     static final int PORT = 8770;
     private static final String SERVICE_TYPE = "_yang._tcp";
     private static final String VERIFY_ENDPOINT =
-            "https://113.44.75.227/api/lan/verify";
+            Net.BASE + "/api/lan/verify";
     private static final String WS_GUID =
             "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -393,26 +395,15 @@ final class LanServer {
      *  (ok/valid/success = false). Anything else, including the
      *  server being unreachable, means no. */
     private static boolean verifyTicket(String token, String ticket) {
-        HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection)
-                    new URL(VERIFY_ENDPOINT).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setRequestProperty("Authorization", "Bearer " + token);
-            conn.setRequestProperty("Content-Type", "application/json");
-            conn.setConnectTimeout(6000);
-            conn.setReadTimeout(6000);
-            conn.setDoOutput(true);
             JSONObject body = new JSONObject();
             body.put("ticket", ticket);
-            OutputStream out = conn.getOutputStream();
-            out.write(body.toString().getBytes(StandardCharsets.UTF_8));
-            out.close();
-            if (conn.getResponseCode() != 200) return false;
-            String response = readCapped(conn.getInputStream(), 4096);
-            if (response.trim().isEmpty()) return true;
+            Net.Resp resp = Net.post(VERIFY_ENDPOINT, token,
+                    body, 6000, 6000);
+            if (resp.status != 200) return false;
+            if (resp.body.trim().isEmpty()) return true;
             try {
-                JSONObject json = new JSONObject(response);
+                JSONObject json = new JSONObject(resp.body);
                 for (String key : new String[]{"ok", "valid", "success"}) {
                     if (json.has(key) && !json.optBoolean(key, false)) {
                         return false;
@@ -420,14 +411,11 @@ final class LanServer {
                 }
                 return true;
             } catch (Exception notJson) {
-                return true; // Status was 200; body shape is not ours.
+                return true;
             }
         } catch (Exception e) {
             return false;
         }
-        // 5.2: body fully read; no disconnect() so the socket
-        // returns to the keep-alive pool (no TLS handshake
-        // on the next request).
     }
 
     private static String readCapped(InputStream in, int cap)

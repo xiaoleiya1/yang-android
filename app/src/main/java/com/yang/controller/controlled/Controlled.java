@@ -1,5 +1,7 @@
 package com.yang.controller.controlled;
 
+import com.yang.controller.Net;
+
 import android.Manifest;
 import android.app.Activity;
 import android.app.NotificationChannel;
@@ -359,29 +361,11 @@ public final class Controlled {
      *  Synchronous; call off the main thread. Never throws. */
     public static void fetchServerPushMode(Context context) {
         String token = ControlledStore.token(context);
-        HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(
-                    "https://113.44.75.227/api/settings")
-                    .openConnection();
-            if (!token.isEmpty()) {
-                conn.setRequestProperty("Authorization",
-                        "Bearer " + token);
-            }
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(5000);
-            if (conn.getResponseCode() != 200) return;
-            StringBuilder body = new StringBuilder();
-            try (InputStream in = conn.getInputStream()) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0
-                        && body.length() < 262144) {
-                    body.append(new String(buf, 0, n,
-                            StandardCharsets.UTF_8));
-                }
-            }
-            JSONObject settings = new JSONObject(body.toString());
+            Net.Resp resp = Net.get("/api/settings", token,
+                    5000, 5000);
+            if (resp.status != 200) return;
+            JSONObject settings = resp.json();
             String mode = settings.optString("notifications_mode",
                     settings.optString("push_mode", ""));
             Boolean iosOnline = settings.has("ios_online")
@@ -433,27 +417,11 @@ public final class Controlled {
         status.fetched = true;
         String token = ControlledStore.token(context);
         if (token.isEmpty()) return status;
-        HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(
-                    "https://113.44.75.227/api/drive/backup/status")
-                    .openConnection();
-            conn.setRequestProperty("Authorization",
-                    "Bearer " + token);
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(5000);
-            if (conn.getResponseCode() != 200) return status;
-            StringBuilder body = new StringBuilder();
-            try (InputStream in = conn.getInputStream()) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0
-                        && body.length() < 262144) {
-                    body.append(new String(buf, 0, n,
-                            StandardCharsets.UTF_8));
-                }
-            }
-            JSONObject root = new JSONObject(body.toString());
+            Net.Resp resp = Net.get("/api/drive/backup/status",
+                    token, 5000, 5000);
+            if (resp.status != 200) return status;
+            JSONObject root = resp.json();
             JSONObject devices = root.optJSONObject("devices");
             JSONObject android = devices == null ? null
                     : devices.optJSONObject("android");
@@ -1141,7 +1109,7 @@ public final class Controlled {
                     deviceName == null ? "" : deviceName);
             payload.put("model", Build.MODEL);
             created = postJson(
-                    "https://113.44.75.227/api/device/pair-request",
+                    "/api/device/pair-request",
                     payload, null);
         } catch (Exception e) {
             pairCode = "";
@@ -1175,8 +1143,7 @@ public final class Controlled {
                 statusPayload.put("id", id);
                 statusPayload.put("secret", secret);
                 status = postJson(
-                        "https://113.44.75.227"
-                                + "/api/device/pair-request/status",
+                        "/api/device/pair-request/status",
                         statusPayload, null);
             } catch (Exception e) {
                 // Transient: keep showing the same code (the
@@ -1238,37 +1205,7 @@ public final class Controlled {
 
     private static JSONObject postJson(String url, JSONObject payload,
                                        String token) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection)
-                new URL(url).openConnection();
-        conn.setRequestMethod("POST");
-        conn.setRequestProperty("Content-Type", "application/json");
-        if (token != null) {
-            conn.setRequestProperty("Authorization",
-                    "Bearer " + token);
-        }
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(10000);
-        conn.setDoOutput(true);
-        try (OutputStream out = conn.getOutputStream()) {
-            out.write(payload.toString()
-                    .getBytes(StandardCharsets.UTF_8));
-        }
-        InputStream in = conn.getResponseCode() < 400
-                ? conn.getInputStream() : conn.getErrorStream();
-        // 5.2: body fully read, no disconnect — keep-alive pool.
-        return new JSONObject(in == null ? "{}" : readFully(in));
-    }
-
-    private static String readFully(InputStream in) throws Exception {
-        try (InputStream stream = in;
-             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = stream.read(buf)) != -1) {
-                out.write(buf, 0, n);
-            }
-            return out.toString("UTF-8");
-        }
+        return Net.post(url, token, payload, 10000, 10000).json();
     }
 
     // ------------------------------------------------------------ icon / app sync
@@ -1317,7 +1254,7 @@ public final class Controlled {
                 }
                 JSONObject payload = new JSONObject();
                 payload.put("apps", apps);
-                postJson("https://113.44.75.227/api/android/apps",
+                postJson("/api/android/apps",
                         payload, token);
             } catch (Exception ignored) {
             }
