@@ -24,6 +24,7 @@ import android.net.NetworkCapabilities;
 import android.net.TrafficStats;
 
 import com.yang.controller.controlled.Controlled;
+import com.yang.controller.ime.VoiceModelManager;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -681,6 +682,18 @@ public class MainActivity extends Activity {
         LinearLayout card = card();
         card.addView(cardTitle("YANG 输入法",
                 imeSelected ? "使用中" : imeEnabled ? "已启用" : "未启用"));
+        // 离线语音模型状态（只读一行；下载/切换/删除在
+        // 输入法内「设置」页，未下载时语音走系统识别）。
+        try {
+            VoiceModelManager models = new VoiceModelManager(this);
+            TextView voiceLine = Ui.sub(this,
+                    "离线语音：" + models.engineDescription()
+                            + "（输入法设置里下载 SenseVoice/Zipformer）");
+            voiceLine.setTextSize(12);
+            voiceLine.setPadding(0, Ui.dp(this, 6), 0, 0);
+            card.addView(voiceLine);
+        } catch (Throwable ignored) {
+        }
         LinearLayout buttons = buttonRow();
         if (!imeEnabled) {
             TextView enable = button("启用输入法", true);

@@ -33,6 +33,29 @@ iPhone 发起。包名 `com.yang.controller`（沿用合并版，保证覆盖安
   显示谁在控制/干什么/开始时间/时长，可拖动，非被控隐藏）、
   远程配置。配对 token 存 `yang` preferences。
 
+## 离线语音模型（按需下载）
+模型不进安装包：输入法内「设置」页二选一下载到
+`filesDir/voice_models/`，主页输入法卡显示状态。
+- SenseVoiceSmall INT8 约 230 MB：准确率最高，中英日韩粤，
+  非流式带标点；官方 SHA-256 强制校验。
+- Zipformer Small CTC 中文 INT8 约 27 MB：流式边说边出字；
+  首次下载记录大小+SHA-256 清单，之后校验比对清单。
+下载前查可用空间（模型×1.15+50 MB），逐文件 .part 落盘、
+校验通过才改名，可取消/校验/删除/切换。未下载时语音键
+走系统 SpeechRecognizer 兜底并如实标注。推理运行时
+（sherpa-onnx AAR/.so）接入点在
+`ime/VoiceModelManager.RUNTIME_LINKED`，未接入前不假装
+离线识别。
+
+## 6.1 (601)
+- 离线语音模型下载管理（见上节）：SenseVoiceSmall INT8
+  约 230 MB 高质量 / Zipformer 约 27 MB 极速二选一，
+  按需下载不塞包、SHA-256 校验、未下载系统语音兜底。
+- 含 6.0：地球（状态球）卡顿优化、去顶部 YANG 标题、
+  按钮实时状态美化、去 6 位码只四位配对码低调显示、
+  实时状态框、智能配对步骤、输入法（拼音/表情/剪贴板/
+  常用语/手写/语音/单手悬浮/专属跳转）。
+
 ## 构建
 
 GitHub Actions（`.github/workflows/build.yml`）：JDK 17 + Gradle 8.7，

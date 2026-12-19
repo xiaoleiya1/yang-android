@@ -82,6 +82,8 @@ public class YangImeService extends InputMethodService {
 
     private SpeechRecognizer recognizer;
     private boolean listening;
+    /** 离线语音模型下载管理（按需下载，不进安装包）。 */
+    private VoiceModelManager voiceModels;
     private ClipboardManager clipboard;
     private final ClipboardManager.OnPrimaryClipChangedListener
             clipListener = this::rememberClipboard;
@@ -98,6 +100,21 @@ public class YangImeService extends InputMethodService {
         layoutMode = prefs.getInt("layout", LAYOUT_NORMAL);
         heightScale = prefs.getFloat("height", 1f);
         floatBottomDp = prefs.getInt("float_bottom", 24);
+        voiceModels = new VoiceModelManager(this);
+        voiceModels.setListener(id -> {
+            // 下载进度走候选栏状态（不重建设置页，免得
+            // 滚动位置每 1% 跳一次）；完成/失败才原地刷新。
+            if (voiceModels.isBusy(id)) {
+                statusText = VoiceModelManager.spec(id).title
+                        + " " + voiceModels.stateText(id);
+            } else {
+                statusText = voiceModels.lastMessage();
+                if (mode == MODE_SETTINGS && body != null) {
+                    rebuildBody();
+                }
+            }
+            updateCandidates();
+        });
         clipboard = (ClipboardManager) getSystemService(
                 Context.CLIPBOARD_SERVICE);
         if (clipboard != null) {
@@ -670,7 +687,68 @@ public class YangImeService extends InputMethodService {
         system.addView(key("返回键盘", 1.5f,
                 () -> switchMode(MODE_PINYIN), true));
         pad.addView(system);
-        return pad;
+        // 离线语音模型管理：二选一按需下载（不进安装包），
+        // 未下载时语音键走系统识别兜底。
+        pad.addView(voiceModelSection());
+        ScrollView scroll = new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, keyHeightDp() * 4)));
+        scroll.addView(pad);
+        return scroll;
+    }
+
+    private View voiceModelSection() {
+        LinearLayout section = new LinearLayout(this);
+        section.setOrientation(LinearLayout.VERTICAL);
+        TextView header = new TextView(this);
+        header.setText("离线语音模型（按需下载，不占安装包）· "
+                + voiceModels.engineDescription()
+                + " · 可用空间"
+                + VoiceModelManager.formatBytes(
+                        voiceModels.freeBytes()));
+        header.setTextSize(12);
+        header.setTextColor(Ui.muted(this));
+        header.setPadding(Ui.dp(this, 6), Ui.dp(this, 10),
+                Ui.dp(this, 6), Ui.dp(this, 2));
+        section.addView(header);
+        for (String id : VoiceModelManager.IDS) {
+            VoiceModelManager.Spec spec =
+                    VoiceModelManager.spec(id);
+            boolean selected = id.equals(voiceModels.selectedId());
+            LinearLayout title = keyRow();
+            title.addView(key((selected ? "● " : "○ ")
+                            + spec.title + " "
+                            + voiceModels.stateText(id),
+                    3f, () -> voiceModels.select(id), selected));
+            section.addView(title);
+            TextView detail = new TextView(this);
+            detail.setText(spec.tagline);
+            detail.setTextSize(11);
+            detail.setTextColor(Ui.muted(this));
+            detail.setPadding(Ui.dp(this, 8), 0,
+                    Ui.dp(this, 8), Ui.dp(this, 2));
+            section.addView(detail);
+            LinearLayout actions = keyRow();
+            if (voiceModels.isBusy(id)) {
+                actions.addView(key("取消", 1f,
+                        () -> voiceModels.cancel()));
+            } else if (voiceModels.isReady(id)) {
+                if (!selected) {
+                    actions.addView(key("选用", 1f,
+                            () -> voiceModels.select(id), true));
+                }
+                actions.addView(key("校验", 1f,
+                        () -> voiceModels.verify(id)));
+                actions.addView(key("删除", 1f,
+                        () -> voiceModels.delete(id)));
+            } else {
+                actions.addView(key("下载", 1f,
+                        () -> voiceModels.download(id), true));
+            }
+            section.addView(actions);
+        }
+        return section;
     }
 
     private void adjustHeight(float delta) {
@@ -895,6 +973,17 @@ public class YangImeService extends InputMethodService {
             statusText = "";
             setInputView(buildRoot());
             return;
+        }
+        // 离线入口路由：所选模型已下载且 sherpa-onnx
+        // 推理运行时已接入时走离线（接入点见
+        // VoiceModelManager.RUNTIME_LINKED）；未下载/
+        // 引擎未接入走系统识别兜底，状态栏如实标注。
+        boolean offlineReady = voiceModels.isReady(
+                voiceModels.selectedId())
+                && VoiceModelManager.RUNTIME_LINKED;
+        if (!offlineReady) {
+            statusText = voiceModels.engineDescription();
+            updateCandidates();
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             statusText = "系统语音识别不可用";
