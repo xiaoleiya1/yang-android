@@ -56,6 +56,15 @@
          OEM builds from dropping mDNS. -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
+    <!-- SpeechRecognizer visibility on Android 11+: without
+         this query isRecognitionAvailable() returns false and
+         voice input silently never starts. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
+
     <!-- allowBackup=false: the pairing token lives in
          SharedPreferences and must not leave the device through
          backup/device transfer. -->

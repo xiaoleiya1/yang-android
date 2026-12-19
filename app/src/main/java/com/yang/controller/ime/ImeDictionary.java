@@ -99,6 +99,74 @@ final class ImeDictionary {
         return out;
     }
 
+    /** T9 digit signature of a pinyin key (abc=2 ... wxyz=9). */
+    static String t9Signature(String pinyin) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < pinyin.length(); i++) {
+            char c = pinyin.charAt(i);
+            if (c >= 'a' && c <= 'c') out.append('2');
+            else if (c >= 'd' && c <= 'f') out.append('3');
+            else if (c >= 'g' && c <= 'i') out.append('4');
+            else if (c >= 'j' && c <= 'l') out.append('5');
+            else if (c >= 'm' && c <= 'o') out.append('6');
+            else if (c >= 'p' && c <= 's') out.append('7');
+            else if (c >= 't' && c <= 'v') out.append('8');
+            else if (c >= 'w' && c <= 'z') out.append('9');
+        }
+        return out.toString();
+    }
+
+    /** Pinyin spellings whose T9 signature starts with digits,
+     *  exact-length spellings first (for the filter chips). */
+    static List<String> t9Spellings(String digits) {
+        List<String> exact = new ArrayList<>();
+        List<String> longer = new ArrayList<>();
+        if (digits == null || digits.isEmpty()) return exact;
+        for (String key : PINYIN.keySet()) {
+            String sig = t9Signature(key);
+            if (sig.equals(digits)) exact.add(key);
+            else if (sig.startsWith(digits)) longer.add(key);
+        }
+        longer.sort((a, b) -> a.length() != b.length()
+                ? a.length() - b.length() : a.compareTo(b));
+        LinkedHashSet<String> out = new LinkedHashSet<>(exact);
+        for (String k : longer) {
+            out.add(k);
+            if (out.size() >= 12) break;
+        }
+        return new ArrayList<>(out);
+    }
+
+    /** T9 candidates: dictionary entries whose signature starts
+     *  with the typed digits; when a spelling filter is chosen,
+     *  only that spelling (plus longer keys it prefixes). */
+    static List<String> t9Candidates(String digits, String filter) {
+        LinkedHashSet<String> out = new LinkedHashSet<>();
+        if (digits == null || digits.isEmpty()) return new ArrayList<>();
+        if (filter != null && !filter.isEmpty()) {
+            return pinyinCandidates(filter);
+        }
+        List<String> keys = new ArrayList<>();
+        for (String key : PINYIN.keySet()) {
+            if (t9Signature(key).startsWith(digits)) keys.add(key);
+        }
+        keys.sort((a, b) -> {
+            int ea = t9Signature(a).equals(digits) ? 0 : 1;
+            int eb = t9Signature(b).equals(digits) ? 0 : 1;
+            if (ea != eb) return ea - eb;
+            return a.length() != b.length()
+                    ? a.length() - b.length() : a.compareTo(b);
+        });
+        for (String key : keys) {
+            for (String c : PINYIN.get(key).split(" ")) {
+                out.add(c);
+                if (out.size() >= 30) break;
+            }
+            if (out.size() >= 30) break;
+        }
+        return new ArrayList<>(out);
+    }
+
     /** 手写找字： chars matching drawn stroke count and/or a
      *  chosen component （偏旁）, either filter may be empty. */
     static List<String> strokeCandidates(int strokeCount,
