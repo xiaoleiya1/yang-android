@@ -716,9 +716,14 @@ public final class Controlled {
         AdbStatus status = new AdbStatus();
         status.wirelessDebuggingOn =
                 AdbMode.wirelessDebuggingOn(context);
-        status.paired = AdbMode.isPaired(context);
         status.enabled = AdbMode.isEnabled(context);
         status.connected = AdbMode.isConnected();
+        // ADB-first pairing recognition: a live/enabled ADB
+        // channel proves pairing even if the stored paired
+        // flag was lost (reinstall/restore) — never send the
+        // user back through pairing while ADB already works.
+        status.paired = AdbMode.isPaired(context)
+                || status.enabled || status.connected;
         status.connecting = AdbMode.isConnecting();
         status.projectMediaAllowed =
                 AdbMode.projectMediaAllowed(context);
@@ -998,9 +1003,13 @@ public final class Controlled {
      * an inline code field instead — still no popup.
      */
     public static void startAdbPairing(Activity activity) {
-        adbMessage = "已发通知：点通知打开无线调试，"
-                + "再在通知栏输入配对码";
+        // Notification carries the code input; jump straight
+        // to wireless debugging so the system pairing dialog
+        // is one tap away. The page itself shows no code
+        // field or code instructions.
+        adbMessage = "在通知栏输入配对码完成配对";
         AdbPairing.start(activity);
+        openWirelessDebugging(activity);
     }
 
     /** Inline fallback pairing with a typed 6-digit code

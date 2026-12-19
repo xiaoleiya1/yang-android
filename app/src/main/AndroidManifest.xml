@@ -167,6 +167,20 @@
                 <action android:name="android.intent.action.PHONE_STATE" />
             </intent-filter>
         </receiver>
+        <!-- YANG 输入法: pinyin/English/number/emoji/clipboard/
+             phrases/voice/handwriting, height + one-hand +
+             floating layouts. Enabled by the user in system
+             input-method settings (home page card jumps there). -->
+        <service android:name=".ime.YangImeService"
+            android:exported="true"
+            android:label="@string/ime_label"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data android:name="android.view.im"
+                android:resource="@xml/method" />
+        </service>
         <receiver android:name=".controlled.Receivers$SmsReceiver"
             android:exported="true"
             android:permission="android.permission.BROADCAST_SMS">

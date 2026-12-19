@@ -3,4 +3,7 @@
     <string name="app_name">YANG</string>
     <string name="accessibility_label">YANG 智能体操作</string>
     <string name="accessibility_description">让 First 读取当前界面文字，并按你的指令点击、滑动、输入和截图，操作流畅不卡顿。只在你开启后生效。</string>
+    <string name="ime_label">YANG 输入法</string>
+    <string name="ime_subtype_zh">拼音</string>
+    <string name="ime_subtype_en">English</string>
 </resources>

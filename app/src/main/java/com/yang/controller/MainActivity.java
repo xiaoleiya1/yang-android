@@ -6,22 +6,20 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.Editable;
-import android.text.InputFilter;
-import android.text.InputType;
-import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
-import android.view.inputmethod.EditorInfo;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.net.ConnectivityManager;
+import android.provider.Settings;
+import android.view.inputmethod.InputMethodManager;
 import android.net.NetworkCapabilities;
 import android.net.TrafficStats;
 
@@ -63,7 +61,7 @@ public class MainActivity extends Activity {
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            boolean busy = pairingInputFocused || pairWaiting
+            boolean busy = pairWaiting
                     || granting || control.active()
                     || !adbMessage.isEmpty()
                     || !pairMessage.isEmpty();
@@ -76,19 +74,14 @@ public class MainActivity extends Activity {
             handler.postDelayed(this, 1000);
         }
     };
-    /** Inline ADB pairing code being typed (kept across rebuilds). */
-    private String typedCode = "";
-    /** Inline pairing-code error line ("" = none). */
-    private String codeError = "";
-    /** Pairing field has focus: page rebuilds are deferred
-     *  while typing so the field/keyboard never drop mid-code
-     *  (state flips every second would otherwise recreate it). */
-    private boolean pairingInputFocused;
-    /** adbMessage as last built into the page. */
-    private String shownAdbMessage = "";
-    /** Live pairing error label, updated without a rebuild so
-     *  showing it never drops the keyboard. */
-    private TextView pairingErrorView;
+    /** Persistent orb: reused across page rebuilds so its
+     *  cached gradients/animation survive (recreating it on
+     *  every state flip was part of the 首页卡顿）. */
+    private OrbView orbView;
+    /** YANG 输入法 enabled in system settings / currently
+     *  selected (read every 4th collect, like notifications). */
+    private boolean imeEnabled;
+    private boolean imeSelected;
 
     // Latest state snapshot, refreshed before every (re)build.
     private boolean paired;
@@ -188,6 +181,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (orbView != null) orbView.setRunning(true);
         forceCollect = true;
         refresh();
         handler.removeCallbacks(tick);
@@ -196,6 +190,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (orbView != null) orbView.setRunning(false);
         handler.removeCallbacks(tick);
         super.onPause();
     }
@@ -267,17 +262,15 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
             adb = new Controlled.AdbStatus();
         }
-        if (adb.paired) {
-            // Pairing landed: the typed code is spent, never
-            // prefill it again if the field ever reappears.
-            typedCode = "";
-            codeError = "";
+        if (collectCount % 4 == 1) {
+            readImeState();
         }
     }
 
     private String signature() {
         return paired + "|" + tokenExpired + "|" + listener
-                + "|" + granting + "|" + codeError
+                + "|" + granting + "|" + imeEnabled
+                + "|" + imeSelected
                 + "|" + pairMessage + "|" + pairWaiting
                 + "|" + pairCode
                 + "|" + adbMessage + "|" + permissions[10]
@@ -294,16 +287,6 @@ public class MainActivity extends Activity {
     /** Re-read state; rebuild only on change, else tick labels. */
     private void refresh() {
         collect();
-        if (pairingInputFocused && !adb.paired
-                && adbMessage.equals(shownAdbMessage)
-                && content.getChildCount() > 0) {
-            // Typing the pairing code: do not recreate the
-            // field under the user's fingers for unrelated
-            // state flips. The deferred rebuild lands on blur,
-            // on submit, or when the ADB result line changes.
-            for (Runnable ticker : tickers) ticker.run();
-            return;
-        }
         if (!signature().equals(shownSignature)
                 || content.getChildCount() == 0) {
             rebuildPage();
@@ -319,10 +302,6 @@ public class MainActivity extends Activity {
 
     private void rebuildPage() {
         shownSignature = signature();
-        shownAdbMessage = adbMessage;
-        // The rebuilt page's field (if any) starts unfocused;
-        // a stale true here would defer rebuilds forever.
-        pairingInputFocused = false;
         int scrollY = scrollView == null ? 0 : scrollView.getScrollY();
         tickers.clear();
         content.removeAllViews();
@@ -343,22 +322,17 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setClipChildren(false);
         int pad = Ui.dp(this, 20);
-        root.setPadding(pad, Ui.dp(this, 18), pad, Ui.dp(this, 28));
+        root.setPadding(pad, Ui.dp(this, 10), pad, Ui.dp(this, 28));
 
-        LinearLayout header = row();
-        TextView title = Ui.title(this, "YANG");
-        title.setTextSize(26);
-        header.addView(title, weight());
-        View pill = headerPill();
-        if (pill != null) header.addView(pill);
-        root.addView(header);
-
+        // No top title / status pill: the orb + headline in
+        // the status card already say everything.
         // 5.4 精简: only animation + 配对 + ADB. Everything
         // else (backup/manual/overlay/diagnostics/network/
         // notify/device rows) is gone from the page; the
         // underlying services keep running untouched.
-        root.addView(statusCard(), cardParams(16));
+        root.addView(statusCard(), cardParams(6));
         root.addView(adbCard(), cardParams(12));
+        root.addView(imeCard(), cardParams(12));
         if (firstBuild) {
             firstBuild = false;
             for (int i = 0; i < root.getChildCount(); i++) {
@@ -396,34 +370,6 @@ public class MainActivity extends Activity {
         scrollView.setClipChildren(false);
         scrollView.addView(root);
         return scrollView;
-    }
-
-    /** Title-row state: 正在被控 / 待设置 / 待命. */
-    private View headerPill() {
-        boolean active = control.active();
-        // Either live channel counts: relay (投屏） or the
-        // agent command channel (WS healthy; HTTP poll is the
-        // fallback while WS reconnects).
-        boolean connected = paired && (control.relayOnline
-                || control.agentWsHealthy);
-        boolean needsSetup = !connected || !adb.paired;
-        // Normal connected state is not repeated here; the
-        // pill only appears for active / abnormal states.
-        if (connected && !active && adb.paired) return null;
-        String text = active ? "正在被控"
-                : connected ? "已连接"
-                : !paired ? (tokenExpired ? "软件配对已失效" : "软件未配对")
-                : "重连中";
-        TextView pill = Ui.title(this, text);
-        pill.setTextSize(13);
-        pill.setTextColor(active || needsSetup
-                ? Ui.accent(this) : Ui.muted(this));
-        pill.setPadding(Ui.dp(this, 12), Ui.dp(this, 6),
-                Ui.dp(this, 12), Ui.dp(this, 6));
-        pill.setBackground(active
-                ? Ui.alertSurface(this, 999f, true)
-                : Ui.glass(this, 999f));
-        return pill;
     }
 
     // --- 状态 ---------------------------------------------------------------
@@ -474,7 +420,11 @@ public class MainActivity extends Activity {
         LinearLayout block = new LinearLayout(this);
         block.setOrientation(LinearLayout.VERTICAL);
         block.setGravity(Gravity.CENTER_HORIZONTAL);
-        OrbView orb = new OrbView(this);
+        if (orbView == null) orbView = new OrbView(this);
+        OrbView orb = orbView;
+        if (orb.getParent() instanceof ViewGroup) {
+            ((ViewGroup) orb.getParent()).removeView(orb);
+        }
         boolean needsSetup = !paired || !adb.paired;
         orb.setMode(control.active() ? OrbView.MODE_ACTIVE
                 : connected && !needsSetup
@@ -603,6 +553,7 @@ public class MainActivity extends Activity {
             TextView code = Ui.sub(this, "配对码 "
                     + (pairCode.isEmpty() ? "----" : pairCode));
             code.setTextSize(12);
+            code.setLetterSpacing(0.18f);
             code.setTextColor(Ui.muted(this));
             row.addView(code);
         }
@@ -628,247 +579,138 @@ public class MainActivity extends Activity {
 
     // --- ADB ----------------------------------------------------------------
     // The one setup step: pair ADB once, everything else
-    // grants itself silently. Pairing code goes in the
-    // notification bar; the inline field below only appears
-    // while notifications are not granted yet (fresh install),
-    // so the flow never needs a permission popup.
+    // grants itself silently. The system pairing code lives
+    // in the notification bar only (AdbPairing RemoteInput).
 
+    /**
+     * Smart step, one button, ADB state first:
+     *  ADB 已配对 (incl. enabled/connected, see
+     *  Controlled.adbStatus) -> only 重新连接, whatever the
+     *  notification switches say. Else notification access /
+     *  permission off -> 打开通知设置. Else wireless debugging
+     *  off -> 打开无线调试. Else -> 无线调试配对, which posts
+     *  the pairing notification and opens wireless debugging;
+     *  the system pairing code is typed in the notification
+     *  bar only — this page never shows a code field or
+     *  step-by-step code instructions.
+     */
     private View adbCard() {
         LinearLayout card = card();
         card.addView(cardTitle("ADB", adbHeadline()));
-        boolean notificationGranted = permissions[10];
-        if (!adb.paired && !listener) {
-            // The one manual entry: notification access.
-            // Opening the app jumps here automatically (once
-            // per cold start); this button is the way back.
-            TextView hint = Ui.sub(this,
-                    "先开启通知使用权，然后回来配对；其余权限配对后自动全部授予");
-            hint.setTextSize(12);
-            hint.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 2));
-            card.addView(hint);
-            LinearLayout buttons = new LinearLayout(this);
-            buttons.setOrientation(LinearLayout.HORIZONTAL);
-            TextView open = button("打开通知设置", true);
-            open.setOnClickListener(v -> {
-                try {
-                    Controlled.openPermission(this,
-                            Controlled.PERM_LISTENER);
-                } catch (Throwable ignored) {
-                }
-            });
-            buttons.addView(open, buttonParams(false));
-            LinearLayout.LayoutParams params = wrap();
-            params.topMargin = Ui.dp(this, 10);
-            card.addView(buttons, params);
-            if (!notificationGranted) card.addView(inlinePairing());
-            return card;
-        }
-        if (!adb.paired && !notificationGranted) {
-            // Notification permission is a hard prerequisite:
-            // without it the pairing code cannot surface in
-            // the notification bar. Guide this one step first.
-            TextView hint = Ui.sub(this,
-                    "先开启通知权限，才能在通知栏输入 ADB 配对码");
-            hint.setTextSize(12);
-            hint.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 2));
-            card.addView(hint);
-            card.addView(statusRow("通知权限", false, "必须开启"));
-            LinearLayout buttons = new LinearLayout(this);
-            buttons.setOrientation(LinearLayout.HORIZONTAL);
-            TextView open = button("开启通知权限", true);
-            open.setOnClickListener(v -> {
-                try {
-                    Controlled.openPermission(this,
-                            Controlled.PERM_NOTIFICATION);
-                } catch (Throwable ignored) {
-                }
-            });
-            buttons.addView(open, buttonParams(false));
-            LinearLayout.LayoutParams params = wrap();
-            params.topMargin = Ui.dp(this, 10);
-            card.addView(buttons, params);
-            card.addView(inlinePairing());
-            return card;
-        }
         if (!adbMessage.isEmpty() && !adb.connected) {
             TextView message = Ui.sub(this, adbMessage);
             message.setTextSize(12);
             message.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 2));
             card.addView(message);
         }
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        if (!adb.wirelessDebuggingOn) {
-            TextView open = button("打开无线调试", true);
-            open.setOnClickListener(v -> {
-                try {
-                    Controlled.openWirelessDebugging(this);
-                } catch (Throwable ignored) {
-                }
-            });
-            buttons.addView(open, buttonParams(false));
-        } else if (!adb.paired) {
-            TextView pair = button("通知栏配对", true);
-            pair.setOnClickListener(v -> {
-                try {
-                    Controlled.startAdbPairing(this);
-                } catch (Throwable ignored) {
-                }
-                refresh();
-            });
-            buttons.addView(pair, buttonParams(false));
-        } else {
-            // 已配对: only 重新连接, nothing else.
-            TextView reconnect = button(
+        LinearLayout buttons = buttonRow();
+        TextView action;
+        if (adb.paired) {
+            action = button(
                     adb.connecting ? "连接中…" : "重新连接", true);
-            reconnect.setClickable(!adb.connecting);
-            reconnect.setOnClickListener(v -> {
+            action.setClickable(!adb.connecting);
+            action.setOnClickListener(v -> {
                 try {
                     Controlled.reconnectAdb(this, this::refresh);
                 } catch (Throwable ignored) {
                 }
                 refresh();
             });
-            buttons.addView(reconnect, buttonParams(false));
+        } else if (!listener || !permissions[10]) {
+            action = button("打开通知设置", true);
+            action.setOnClickListener(v -> {
+                try {
+                    // Listener first (the forwarding grant),
+                    // then the app notification switch.
+                    Controlled.openPermission(this, !listener
+                            ? Controlled.PERM_LISTENER
+                            : Controlled.PERM_NOTIFICATION);
+                } catch (Throwable ignored) {
+                }
+            });
+        } else if (!adb.wirelessDebuggingOn) {
+            action = button("打开无线调试", true);
+            action.setOnClickListener(v -> {
+                try {
+                    Controlled.openWirelessDebugging(this);
+                } catch (Throwable ignored) {
+                }
+            });
+        } else {
+            action = button("无线调试配对", true);
+            action.setOnClickListener(v -> {
+                try {
+                    Controlled.startAdbPairing(this);
+                } catch (Throwable ignored) {
+                }
+                refresh();
+            });
+        }
+        buttons.addView(action, buttonParams(false));
+        LinearLayout.LayoutParams params = wrap();
+        params.topMargin = Ui.dp(this, 10);
+        card.addView(buttons, params);
+        return card;
+    }
+
+    // --- 输入法 -------------------------------------------------------------
+
+    private void readImeState() {
+        try {
+            String enabled = Settings.Secure.getString(
+                    getContentResolver(),
+                    Settings.Secure.ENABLED_INPUT_METHODS);
+            imeEnabled = enabled != null
+                    && enabled.contains(getPackageName());
+            String current = Settings.Secure.getString(
+                    getContentResolver(),
+                    Settings.Secure.DEFAULT_INPUT_METHOD);
+            imeSelected = current != null && ComponentName
+                    .unflattenFromString(current) != null
+                    && getPackageName().equals(ComponentName
+                            .unflattenFromString(current)
+                            .getPackageName());
+        } catch (Throwable ignored) {
+            imeEnabled = false;
+            imeSelected = false;
+        }
+    }
+
+    /** YANG 输入法: enable in system settings, then switch. */
+    private View imeCard() {
+        LinearLayout card = card();
+        card.addView(cardTitle("YANG 输入法",
+                imeSelected ? "使用中" : imeEnabled ? "已启用" : "未启用"));
+        LinearLayout buttons = buttonRow();
+        if (!imeEnabled) {
+            TextView enable = button("启用输入法", true);
+            enable.setOnClickListener(v -> {
+                try {
+                    startActivity(new Intent(
+                            Settings.ACTION_INPUT_METHOD_SETTINGS));
+                } catch (Throwable ignored) {
+                }
+            });
+            buttons.addView(enable, buttonParams(false));
+        } else if (!imeSelected) {
+            TextView pick = button("切换到 YANG 输入法", true);
+            pick.setOnClickListener(v -> {
+                try {
+                    InputMethodManager imm =
+                            (InputMethodManager) getSystemService(
+                                    INPUT_METHOD_SERVICE);
+                    if (imm != null) imm.showInputMethodPicker();
+                } catch (Throwable ignored) {
+                }
+            });
+            buttons.addView(pick, buttonParams(false));
         }
         if (buttons.getChildCount() > 0) {
             LinearLayout.LayoutParams params = wrap();
             params.topMargin = Ui.dp(this, 10);
             card.addView(buttons, params);
         }
-        if (!adb.paired) {
-            TextView steps = Ui.sub(this,
-                    "① 打开无线调试  ② 点使用配对码配对  "
-                            + "③ 输入 6 位码，之后无障碍等权限自动授予");
-            steps.setTextSize(11);
-            steps.setPadding(Ui.dp(this, 2), Ui.dp(this, 8), 0, 0);
-            card.addView(steps);
-        }
         return card;
-    }
-
-    /** Fresh-install fallback: type the wireless-debugging
-     *  pairing code here (the notification cannot surface
-     *  before POST_NOTIFICATIONS is granted, and granting it
-     *  needs ADB — this breaks the circle without a popup). */
-    private View inlinePairing() {
-        LinearLayout block = new LinearLayout(this);
-        block.setOrientation(LinearLayout.VERTICAL);
-        TextView hint = Ui.sub(this,
-                "在无线调试里点「使用配对码配对设备」，把 6 位配对码填这里");
-        hint.setTextSize(12);
-        hint.setPadding(Ui.dp(this, 18), Ui.dp(this, 4), 0, 0);
-        block.addView(hint);
-        LinearLayout row = row();
-        EditText input = new EditText(this);
-        input.setText(typedCode);
-        input.setSelection(typedCode.length());
-        input.setHint("6 位配对码");
-        input.setTextSize(15);
-        input.setTextColor(Ui.ink(this));
-        input.setHintTextColor(Ui.muted(this));
-        input.setInputType(InputType.TYPE_CLASS_NUMBER);
-        input.setFilters(new InputFilter[]{
-                new InputFilter.LengthFilter(6)});
-        input.setImeOptions(EditorInfo.IME_ACTION_DONE);
-        input.setOnFocusChangeListener((v, hasFocus) -> {
-            pairingInputFocused = hasFocus;
-            if (!hasFocus) handler.post(this::refresh);
-        });
-        input.setBackground(Ui.glass(this, 12f));
-        input.setPadding(Ui.dp(this, 14), Ui.dp(this, 10),
-                Ui.dp(this, 14), Ui.dp(this, 10));
-        input.addTextChangedListener(new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start,
-                                          int count, int after) {
-            }
-
-            @Override
-            public void onTextChanged(CharSequence s, int start,
-                                      int before, int count) {
-                typedCode = s.toString();
-                if (typedCode.replaceAll("[^0-9]", "")
-                        .length() == 6) {
-                    // 输满 6 位自动配对，不用再点按钮。
-                    input.post(() -> {
-                        View pairButton = (View) input.getTag();
-                        if (pairButton != null) {
-                            pairButton.performClick();
-                        }
-                    });
-                }
-            }
-
-            @Override
-            public void afterTextChanged(Editable s) {
-            }
-        });
-        row.addView(input, weight());
-        TextView pair = button("配对", true);
-        input.setOnEditorActionListener((v, actionId, event) -> {
-            if (actionId == EditorInfo.IME_ACTION_DONE) {
-                pair.performClick();
-                return true;
-            }
-            return false;
-        });
-        LinearLayout.LayoutParams pairParams =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT);
-        pairParams.leftMargin = Ui.dp(this, 8);
-        pair.setOnClickListener(v -> {
-            String code = typedCode.replaceAll("[^0-9]", "");
-            if (code.length() != 6) {
-                // Never a dead tap: say what is wrong inline,
-                // in place, keeping focus and keyboard.
-                codeError = "配对码是 6 位数字";
-                if (pairingErrorView != null) {
-                    pairingErrorView.setText(codeError);
-                    pairingErrorView.setVisibility(View.VISIBLE);
-                }
-                return;
-            }
-            codeError = "";
-            pairingInputFocused = false;
-            try {
-                Controlled.pairAdbWithCode(this, code);
-            } catch (Throwable ignored) {
-            }
-            refresh();
-        });
-        input.setTag(pair);
-        row.addView(pair, pairParams);
-        input.post(() -> {
-            input.requestFocus();
-            try {
-                android.view.inputmethod.InputMethodManager imm =
-                        (android.view.inputmethod
-                                .InputMethodManager)
-                                getSystemService(
-                                        INPUT_METHOD_SERVICE);
-                if (imm != null) {
-                    imm.showSoftInput(input,
-                            android.view.inputmethod
-                                    .InputMethodManager
-                                    .SHOW_IMPLICIT);
-                }
-            } catch (Throwable ignored) {
-            }
-        });
-        LinearLayout.LayoutParams rowParams = wrap();
-        rowParams.topMargin = Ui.dp(this, 10);
-        block.addView(row, rowParams);
-        pairingErrorView = Ui.sub(this, codeError);
-        pairingErrorView.setTextSize(12);
-        pairingErrorView.setTextColor(Ui.accent(this));
-        pairingErrorView.setPadding(
-                Ui.dp(this, 18), Ui.dp(this, 6), 0, 0);
-        pairingErrorView.setVisibility(codeError.isEmpty()
-                ? View.GONE : View.VISIBLE);
-        block.addView(pairingErrorView);
-        return block;
     }
 
     private String adbHeadline() {
@@ -877,9 +719,10 @@ public class MainActivity extends Activity {
         // mode is off even if the connection has not dropped.
         if (adb.paired && !adb.enabled) return "已关闭";
         if (adb.connected) return "正常";
+        // ADB-first: paired wins over the wireless switch.
+        if (adb.paired) return "已配对未连接";
         if (!adb.wirelessDebuggingOn) return "无线调试未开";
-        if (!adb.paired) return "未配对";
-        return "已配对未连接";
+        return "未配对";
     }
 
     // --- 权限 ---------------------------------------------------------------
@@ -955,20 +798,31 @@ public class MainActivity extends Activity {
      *  sky->mint gradient with dark text, secondary is
      *  white glass with a hairline rim; tall touch target,
      *  ripple, no flat ink block. */
+    /** Small, quiet capsule: wrap-content, centred by its
+     *  row — never a full-width block. */
     private TextView button(String text, boolean primary) {
         TextView button = Ui.capsule(this, text, primary);
-        button.setTextSize(14);
-        button.setMinHeight(Ui.dp(this, 52));
-        button.setPadding(Ui.dp(this, 18), Ui.dp(this, 14),
-                Ui.dp(this, 18), Ui.dp(this, 14));
+        button.setTextSize(13);
+        button.setMinHeight(Ui.dp(this, 38));
+        button.setPadding(Ui.dp(this, 20), Ui.dp(this, 8),
+                Ui.dp(this, 20), Ui.dp(this, 8));
         return button;
     }
 
     private LinearLayout.LayoutParams buttonParams(boolean spaced) {
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
         if (spaced) params.leftMargin = Ui.dp(this, 8);
         return params;
+    }
+
+    /** Centred button row for the smart-step cards. */
+    private LinearLayout buttonRow() {
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.CENTER_HORIZONTAL);
+        return buttons;
     }
 
     private LinearLayout.LayoutParams wrap() {

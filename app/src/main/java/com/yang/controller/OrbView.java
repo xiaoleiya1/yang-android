@@ -8,6 +8,7 @@ import android.graphics.Paint;
 import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.graphics.Rect;
 import android.graphics.SweepGradient;
 import android.os.SystemClock;
 import android.view.View;
@@ -41,13 +42,72 @@ public class OrbView extends View {
             {Ui.SKY, Ui.MINT_DEEP, Ui.YELLOW};
     private boolean attached;
     private boolean windowVisible = true;
+    private boolean windowFocused = true;
+    /** Activity resumed: MainActivity flips this so a paused /
+     *  backgrounded page never keeps the orb animating. */
+    private boolean running = true;
+    /** Geometry cached in onSizeChanged (no per-frame reads). */
+    private float cx;
+    private float cy;
+    private float base;
+    private final Rect visibleRect = new Rect();
+    private boolean recheckQueued;
 
     public OrbView(Context context) {
         super(context);
-        // 5.2: no software layer — it forced a full CPU redraw
-        // of the orb bitmap every frame. Gradients/arcs are
-        // hardware-accelerated; cached shaders (below) keep
-        // per-frame work to a few draw calls at ~30fps.
+        // Hardware-accelerated canvas, no layer: a hardware
+        // layer would re-render an offscreen buffer every
+        // frame, a software layer a full CPU bitmap. Gradients
+        // are cached per size/accent below, so a frame is a
+        // handful of GPU draw calls at a throttled rate.
+        setLayerType(LAYER_TYPE_NONE, null);
+        setWillNotCacheDrawing(true);
+    }
+
+    /** Start/stop with the host activity's resume/pause. */
+    public void setRunning(boolean value) {
+        if (running == value) return;
+        running = value;
+        if (value) maybeInvalidate();
+    }
+
+    private boolean shouldAnimate() {
+        return running && attached && windowVisible
+                && windowFocused && getVisibility() == VISIBLE;
+    }
+
+    private void maybeInvalidate() {
+        if (shouldAnimate()) postInvalidateOnAnimation();
+    }
+
+    /** Frame interval by state: active stays lively, the
+     *  resting states drop to ~12-15fps (the motion is slow
+     *  breathing/rotation, indistinguishable from 30fps but
+     *  half the GPU wakeups — the reported 首页卡顿 fix). */
+    private long frameIntervalMs() {
+        if (!isHardwareAccelerated()) return 100;
+        switch (mode) {
+            case MODE_ACTIVE:
+                return 50;
+            case MODE_SETUP:
+                return 66;
+            case MODE_CONNECTED:
+                return 80;
+            default:
+                return 120;
+        }
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        cx = w / 2f;
+        cy = h / 2f;
+        base = Math.min(w, h) / 2f;
+        // Size-keyed caches rebuild once for the new size.
+        sphereGradient = null;
+        haloGradient = null;
+        ringGradient = null;
     }
 
     public void setMode(int newMode) {
@@ -61,7 +121,7 @@ public class OrbView extends View {
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         attached = true;
-        postInvalidateOnAnimation();
+        maybeInvalidate();
     }
 
     @Override
@@ -74,29 +134,42 @@ public class OrbView extends View {
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
         windowVisible = visibility == VISIBLE;
-        if (windowVisible && attached) {
-            postInvalidateOnAnimation();
-        }
+        maybeInvalidate();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        windowFocused = hasWindowFocus;
+        maybeInvalidate();
     }
 
     @Override
     protected void onVisibilityChanged(View changedView,
                                        int visibility) {
         super.onVisibilityChanged(changedView, visibility);
-        if (visibility == VISIBLE && attached && windowVisible) {
-            postInvalidateOnAnimation();
-        }
+        maybeInvalidate();
     }
 
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        int w = getWidth();
-        int h = getHeight();
-        if (w <= 0 || h <= 0) return;
-        float cx = w / 2f;
-        float cy = h / 2f;
-        float base = Math.min(w, h) / 2f;
+        if (base <= 0) return;
+        // Scrolled off screen (or clipped away): draw nothing
+        // and stop the frame loop; a slow recheck restarts it
+        // when the orb scrolls back into view.
+        if (!getLocalVisibleRect(visibleRect)
+                || visibleRect.width() < base
+                || visibleRect.height() < base) {
+            if (!recheckQueued) {
+                recheckQueued = true;
+                postDelayed(() -> {
+                    recheckQueued = false;
+                    maybeInvalidate();
+                }, 300);
+            }
+            return;
+        }
         long now = SystemClock.uptimeMillis();
         double t = now / 1000.0;
         float speed = mode == MODE_ACTIVE ? 2.2f
@@ -234,11 +307,11 @@ public class OrbView extends View {
         paint.setColor(Color.WHITE);
         canvas.drawCircle(cx, cy, base * 0.032f * pulse, paint);
 
-        // ~30fps while actually on screen; hidden/occluded
-        // orb stops entirely (visibility callbacks restart).
-        if (attached && windowVisible
-                && getVisibility() == VISIBLE) {
-            postInvalidateDelayed(50);
+        // Throttled frames while actually on screen;
+        // hidden/paused/off-screen orb stops entirely
+        // (visibility/focus/running callbacks restart it).
+        if (shouldAnimate()) {
+            postInvalidateDelayed(frameIntervalMs());
         }
     }
 }
