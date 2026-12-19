@@ -195,6 +195,8 @@ public class YangImeService extends InputMethodService {
     private boolean voiceForceRegular;
     private boolean voiceRetryUsed;
     private boolean voicePreview;
+    private String voiceRaw = "";
+    private String voiceDraft = "";
     private final Runnable voiceStopTimeout = () -> {
         if (listening) {
             listening = false;
@@ -232,8 +234,6 @@ public class YangImeService extends InputMethodService {
     private LinearLayout voiceActionRow;
     private LinearLayout voiceAltRow;
     private WaveView voiceWaveView;
-    private String voiceRaw = "";
-    private String voiceDraft = "";
     private boolean voiceShowRaw;
     private boolean voiceCommitOnResult;
     private String handComponent = "";
