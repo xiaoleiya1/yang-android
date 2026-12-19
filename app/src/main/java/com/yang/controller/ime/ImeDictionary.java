@@ -67,6 +67,23 @@ final class ImeDictionary {
             "phone", "price", "order", "address", "name", "number",
             "yang", "honor", "store", "customer", "product", "service",
             "meeting", "message", "email", "wifi", "android", "iphone",
+            "about", "after", "again", "before", "between", "buy",
+            "cheap", "check", "come", "company", "computer",
+            "discount", "down", "download", "every", "family",
+            "friend", "great", "happy", "help", "home", "important",
+            "internet", "know", "later", "learn", "left", "life",
+            "little", "look", "love", "money", "morning", "music",
+            "need", "never", "new", "night", "now", "open", "people",
+            "photo", "place", "play", "price", "problem", "read",
+            "really", "right", "school", "see", "send", "shop",
+            "small", "sorry", "start", "stop", "study", "system",
+            "take", "talk", "tell", "thing", "think", "three",
+            "today", "together", "update", "use", "video", "wait",
+            "want", "watch", "water", "welcome", "well", "work",
+            "world", "write", "year", "young", "battery", "camera",
+            "charge", "color", "delivery", "device", "discount",
+            "display", "memory", "model", "payment", "repair",
+            "screen", "storage", "trade", "upgrade", "warranty",
     };
 
     static final String[] EMOJI = {
@@ -661,6 +678,117 @@ final class ImeDictionary {
         p("zong", "总 宗 纵 综 踪 鬃 粽"); p("zou", "走 奏 揍 邹 陬");
         p("zu", "组 足 租 祖 族 阻 卒 诅"); p("zuan", "钻 纂 攥");
         p("zui", "最 罪 嘴 醉 咀"); p("zun", "尊 遵 樽"); p("zuo", "做 作 左 坐 座 昨 琢 佐 凿 柞");
+
+        // 6.4 常用词优先扩充（日常+门店）
+        p("woxiangmai", "我想买");
+        p("maishouji", "买手机");
+        p("rongyaoshouji", "荣耀手机");
+        p("youhuojia", "优惠价");
+        p("daodian", "到店");
+        p("zhenji", "真机");
+        p("jiujishouji", "旧手机");
+        p("lingqu", "领取");
+        p("banli", "办理");
+        p("shenfen", "身份证");
+        p("jiedai", "接待");
+        p("daogou", "导购");
+        p("menmian", "门面");
+        p("yingye", "营业");
+        p("yingyeshijian", "营业时间");
+        p("kaimen", "开门");
+        p("guanmen", "关门");
+        p("xiuxi", "休息");
+        p("hecha", "喝茶");
+        p("daoliao", "到了");
+        p("zailu", "在路");
+        p("mashangdao", "马上到");
+        p("wozai", "我在");
+        p("nilaile", "你来了");
+        p("keyide", "可以的");
+        p("fangxinba", "放心吧");
+        p("geinin", "给您");
+        p("bangnin", "帮您");
+        p("chaxun", "查询");
+        p("chakucun", "查库存");
+        p("shouhuan", "手环");
+        p("shoubiao", "手表");
+        p("yunxing", "运行");
+        p("xitonggengxin", "系统更新");
+        p("wanggou", "网购");
+        p("jidian", "几点");
+        p("jintianjidian", "今天几点");
+        p("zenmezou", "怎么走");
+        p("zainali", "在哪里");
+        p("yige", "一个");
+        p("liangge", "两个");
+        p("sange", "三个");
+        p("zuijin", "最近");
+        p("zuijia", "最佳");
+        p("zuihao", "最好");
+        p("zuiyouhui", "最优惠");
+        p("pianyidian", "便宜点");
+        p("guile", "贵了");
+        p("haigui", "还贵");
+        p("meihuo", "没货");
+        p("duanhuo", "断货");
+        p("buhuo", "补货");
+        p("daohuo", "到货");
+        p("yuyue", "预约");
+        p("quhuo", "取货");
+        p("ziti", "自提");
+        p("baoyou", "包邮");
+        p("mianyou", "免邮");
+        p("tuihuanhuo", "退换货");
+        p("suipingbao", "碎屏保");
+        p("fuwufei", "服务费");
+        p("shoufukuan", "首付款");
+        p("jiekou", "接口");
+        p("shuangka", "双卡");
+        p("wangluo4g", "网络");
+        p("xinhao", "信号");
+        p("liuliang", "流量");
+        p("taocan", "套餐");
+        p("huafei", "话费");
+        p("chongzhi", "充值");
+        p("banka", "办卡");
+        p("zhuanyi", "转移");
+        p("daochu", "导出");
+        p("daoru", "导入");
+        p("beifen", "备份");
+        p("huifu", "恢复");
+        p("chuchang", "出厂");
+        p("huifuchuchang", "恢复出厂");
+        p("zhimian", "指纹");
+        p("renlian", "人脸");
+        p("jiesuo", "解锁");
+        p("suoping", "锁屏");
+        p("liangping", "亮屏");
+        p("anping", "暗屏");
+        p("heiping", "黑屏");
+        p("huaping", "花屏");
+        p("suiping", "碎屏");
+        p("huanping", "换屏");
+        p("huanchi", "换电池");
+        p("qinghui", "清灰");
+        p("songxiu", "送修");
+        p("quji", "取机");
+        p("lingji", "领机");
+        p("yanshou", "验收");
+        p("qianshou", "签收");
+        p("hedui", "核对");
+        p("dengji", "登记");
+        p("luru", "录入");
+        p("daobiao", "导表");
+        p("ribao", "日报");
+        p("zhoubao", "周报");
+        p("yuebao", "月报");
+        p("tongji", "统计");
+        p("chengjiao", "成交");
+        p("kaidan", "开单");
+        p("shoudan", "收单");
+        p("jiezhang", "结账");
+        p("duizhang", "对账");
+        p("pandian", "盘点");
 
         COMPONENTS.put("氵", "江河湖海清流深浅温凉洗法注活派浪潮湿满港湾渔泪汗油酒汤池沙沉浮");
         COMPONENTS.put("木", "林森树枝根松柏梅桃李杏杨柳桥机板村材松极构枪柜架校样检");

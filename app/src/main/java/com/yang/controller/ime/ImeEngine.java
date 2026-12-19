@@ -10,7 +10,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * YANG 输入法引擎 6.3 — original native implementation.
+ * YANG 输入法引擎 6.4 — original native implementation.
  *
  * Architecture borrowed (not code) from studying rime/librime
  * (segmentor -> translator -> dictionary/user-dict), trime
@@ -46,11 +46,19 @@ final class ImeEngine {
         /** Pinyin letters (26-key) or digits (T9) consumed. */
         final int consumed;
         final double score;
+        /** 本地纠错候选（近音/邻键/盲打），UI 小标记。 */
+        final boolean corrected;
 
         Candidate(String text, int consumed, double score) {
+            this(text, consumed, score, false);
+        }
+
+        Candidate(String text, int consumed, double score,
+                  boolean corrected) {
             this.text = text;
             this.consumed = consumed;
             this.score = score;
+            this.corrected = corrected;
         }
 
         @Override
@@ -344,6 +352,8 @@ final class ImeEngine {
             score += SYLLABLE_PRIOR.getOrDefault(key, 0.0)
                     / (1.0 + rank);
         }
+        // 生僻降权：词频序靠后的候选再压一档，常用词优先。
+        if (rank >= 8) score -= (rank - 7) * 0.18;
         score += learnBonus(learning, text);
         return score;
     }
@@ -659,7 +669,79 @@ final class ImeEngine {
 
     static List<Candidate> pinyinCandidates(String input,
                                             Learning learning) {
-        return assemble(input, false, "", learning);
+        List<Candidate> base = assemble(input, false, "",
+                learning);
+        if (input == null || input.length() < 3
+                || input.length() > 18) {
+            return base;
+        }
+        build();
+        Set<String> existing = new HashSet<>();
+        for (Candidate c : base) existing.add(c.text);
+        double baseTop = base.isEmpty() ? -30
+                : base.get(0).score;
+        List<Candidate> corrected = new ArrayList<>();
+        for (String variant : ImeAi.pinyinVariants(input)) {
+            if (corrected.size() >= 3) break;
+            boolean dictWord = ImeDictionary.PINYIN
+                    .containsKey(variant)
+                    && !SYLLABLES.contains(variant);
+            if (!dictWord && segmentations(variant).isEmpty()) {
+                continue;
+            }
+            List<Candidate> vc = assemble(variant, false, "",
+                    learning);
+            if (vc.isEmpty()) continue;
+            Candidate top = vc.get(0);
+            // 纠正结果必须全汉字（无 raw 字母残留）
+            boolean clean = true;
+            for (int i = 0; i < top.text.length(); i++) {
+                char ch = top.text.charAt(i);
+                if (ch >= 'a' && ch <= 'z') clean = false;
+            }
+            if (!clean) continue;
+            boolean dupCorrected = false;
+            for (Candidate c : corrected) {
+                if (c.text.equals(top.text)) dupCorrected = true;
+            }
+            if (dupCorrected) continue;
+            double score = top.score - 2.5
+                    + (dictWord ? 1.5 : 0);
+            // 质量门槛：非词典词的纠正必须明显优于原路径，
+            // 挡住邻键乱拼的生僻组合（所机/额欧机）。
+            if (!dictWord && score < baseTop - 1.0) continue;
+            if (dictWord && score < baseTop - 4) continue;
+            existing.add(top.text);
+            corrected.add(new Candidate(top.text,
+                    input.length(), score, true));
+        }
+        if (corrected.isEmpty()) return base;
+        corrected.sort((a, b) -> Double.compare(b.score,
+                a.score));
+        ImeAi.diagCorrections += corrected.size();
+        // 纠正版整段消费，同名分段候选去掉防重复。
+        Set<String> correctedTexts = new HashSet<>();
+        for (Candidate c : corrected) correctedTexts.add(c.text);
+        List<Candidate> filteredBase = new ArrayList<>();
+        for (Candidate c : base) {
+            if (!correctedTexts.contains(c.text)) {
+                filteredBase.add(c);
+            }
+        }
+        base = filteredBase;
+        List<Candidate> out = new ArrayList<>();
+        if (corrected.get(0).score > baseTop) {
+            // 原输入明显打错（zongguo/盲打）：纠正置顶。
+            out.addAll(corrected);
+            out.addAll(base);
+        } else {
+            // 原输入本身成立：纠正排在常用候选之后。
+            int head = Math.min(3, base.size());
+            out.addAll(base.subList(0, head));
+            out.addAll(corrected);
+            out.addAll(base.subList(head, base.size()));
+        }
+        return out;
     }
 
     static List<Candidate> t9Candidates(String digits,

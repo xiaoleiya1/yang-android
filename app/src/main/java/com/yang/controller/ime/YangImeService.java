@@ -60,7 +60,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * YANG 输入法 6.3 — same visual spec as iOS: light grey base
+ * YANG 输入法 6.4 — same visual spec as iOS: light grey base
  * (#E9EBEF), white rounded keys, grey function keys
  * (#D3D7DE), radius 10, light shadow. Default keyboard is
  * the 9-key (T9) pad (left punctuation column, 3x3 letter
@@ -93,12 +93,14 @@ import java.util.Set;
  * in place, never swapped wholesale, so state and listeners
  * survive mode changes.
  *
- * Voice: system SpeechRecognizer (on-device recognizer
- * preferred on API 31+, regular as fallback), permission
- * checked with a guided fix, RMS waveform, partial results
- * previewed as composing text, fresh recognizer per session
- * destroyed after use, plain-Chinese errors. The offline
- * model engine is not linked yet — labelled honestly.
+ * Voice: system SpeechRecognizer (on-device preferred),
+ * live partial in the voice bar above the keyboard with
+ * local correction （去口头禅/同音/标点/金额）, one-tap
+ * 原文/修正/标点/同音备选/重说/上屏； long-press space
+ * release commits the corrected text. Local AI layer
+ * (ImeAi): fuzzy-pinyin + neighbor-key correction,
+ * English spelling, bigram association — all on-device,
+ * no network. Offline model engine not linked yet.
  */
 public class YangImeService extends InputMethodService {
 
@@ -197,8 +199,13 @@ public class YangImeService extends InputMethodService {
         if (listening) {
             listening = false;
             spaceVoiceActive = false;
-            clearVoicePreview();
-            statusText = "语音识别无结果，再试一次";
+            if (voiceDraft.isEmpty()) {
+                clearVoicePreview();
+                voiceRaw = "";
+                statusText = "语音识别无结果，再试一次";
+            } else {
+                statusText = "";
+            }
             destroyRecognizer();
             rebuildToolbar();
             updateCandidates();
@@ -218,6 +225,17 @@ public class YangImeService extends InputMethodService {
             clipListener = this::rememberClipboard;
 
     private HandView handView;
+    private int panelPage;
+    private String lastCommitted = "";
+    private LinearLayout voiceBar;
+    private TextView voiceTextView;
+    private LinearLayout voiceActionRow;
+    private LinearLayout voiceAltRow;
+    private WaveView voiceWaveView;
+    private String voiceRaw = "";
+    private String voiceDraft = "";
+    private boolean voiceShowRaw;
+    private boolean voiceCommitOnResult;
     private String handComponent = "";
 
     // ------------------------------------------------------------ lifecycle
@@ -297,6 +315,8 @@ public class YangImeService extends InputMethodService {
     @Override
     public void onFinishInputView(boolean finishingInput) {
         clearVoicePreview();
+        voiceRaw = "";
+        voiceDraft = "";
         stopVoice();
         clearBuffers();
         super.onFinishInputView(finishingInput);
@@ -536,7 +556,11 @@ public class YangImeService extends InputMethodService {
         statusView.setClickable(true);
         statusView.setFocusable(false);
         statusView.setOnClickListener(v -> {
-            if (!hasBuffer() && !listening) {
+            if (!hasBuffer() && !listening && hasAssociation()
+                    && statusText.isEmpty()) {
+                panelPage = 0;
+                switchMode(MODE_PANEL);
+            } else if (!hasBuffer() && !listening) {
                 statusText = "";
                 updateCandidates();
             }
@@ -598,6 +622,9 @@ public class YangImeService extends InputMethodService {
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT));
         inner.addView(topBar);
+        voiceBar = buildVoiceBar();
+        voiceBar.setVisibility(View.GONE);
+        inner.addView(voiceBar);
 
         body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
@@ -644,10 +671,18 @@ public class YangImeService extends InputMethodService {
         if (toolbarScrollView == null || candidateBar == null) {
             return;
         }
-        boolean showCandidates = !isPanelMode()
+        boolean voiceVisible = listening
+                || !voiceDraft.isEmpty() || !voiceRaw.isEmpty();
+        if (voiceBar != null) {
+            voiceBar.setVisibility(voiceVisible && !isPanelMode()
+                    ? View.VISIBLE : View.GONE);
+            if (voiceVisible) refreshVoiceBar();
+        }
+        boolean showCandidates = !isPanelMode() && !voiceVisible
                 && (hasBuffer() || listening
                         || !statusText.isEmpty()
-                        || mode == MODE_HAND);
+                        || mode == MODE_HAND
+                        || hasAssociation());
         if (voiceStopView != null) {
             voiceStopView.setVisibility(listening
                     ? View.VISIBLE : View.GONE);
@@ -664,7 +699,7 @@ public class YangImeService extends InputMethodService {
         }
         // Panel pages carry their own header; the top slot
         // collapses entirely there.
-        topBar.setVisibility(isPanelMode()
+        topBar.setVisibility(isPanelMode() || voiceVisible
                 ? View.GONE : View.VISIBLE);
         if (isPanelMode()) {
             chromeInitialized = false;
@@ -733,7 +768,7 @@ public class YangImeService extends InputMethodService {
         toolbarRow.setMinimumWidth(getResources()
                 .getDisplayMetrics().widthPixels - Ui.dp(this, 20));
         // Top-left expand button (always): opens the 4x2 panel.
-        toolbarRow.addView(circleButton("⌃", () -> switchMode(MODE_PANEL)));
+        toolbarRow.addView(circleButton("⌃", () -> { panelPage = 0; switchMode(MODE_PANEL); }));
         for (String[] tool : TOOLS) {
             if (!toolbarTools.contains(tool[0])) continue;
             String id = tool[0];
@@ -938,7 +973,7 @@ public class YangImeService extends InputMethodService {
                 rowWidth = 0;
             }
             rowWidth += chipWidth;
-            TextView chip = candidateChip(candidate.text,
+            TextView chip = candidateChip(candidate.text + (candidate.corrected ? "✎" : ""),
                     i == 0, () -> commitCandidate(candidate));
             LinearLayout.LayoutParams params =
                     new LinearLayout.LayoutParams(
@@ -1106,7 +1141,7 @@ public class YangImeService extends InputMethodService {
                     pressVisual(v, KEY_WHITE, 10, false);
                     if (longFired[0]) {
                         spaceVoiceActive = false;
-                        stopVoice();
+                        stopVoice(true);
                     } else if (!sliding[0]) {
                         onSpace();
                     }
@@ -1116,7 +1151,7 @@ public class YangImeService extends InputMethodService {
                     pressVisual(v, KEY_WHITE, 10, false);
                     if (longFired[0]) {
                         spaceVoiceActive = false;
-                        stopVoice();
+                        stopVoice(true);
                     }
                     return true;
                 default:
@@ -1348,11 +1383,15 @@ public class YangImeService extends InputMethodService {
 
     // ------------------------------------------------------------ function panel (图1)
 
+    /**
+     * 工具面板两页。6.3 只有一页且无任何翻页手势，所以
+     * 左右滑不动。6.4: PagerLayout 在父层拦截横滑
+     * （子卡片 clickable 会吃掉触摸，普通 OnTouchListener
+     * 收不到），页点可点，左右边缘 ‹ › 点按兜底。
+     */
     private View functionPanel() {
         LinearLayout pad = new LinearLayout(this);
         pad.setOrientation(LinearLayout.VERTICAL);
-        // Top row: white circle up-arrow (collapse) left,
-        // white capsule + adjust right.
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
@@ -1375,50 +1414,195 @@ public class YangImeService extends InputMethodService {
         top.addView(adjust);
         pad.addView(top);
 
-        String[][] cards = {
-                {"🎙", "语音转文字"},
-                {"☺", "表情"},
-                {"⌨", "键盘选择"},
-                {"▦", "定制工具栏"},
-                {"▤", "剪贴板"},
-                {"≡", "常用语"},
-                {"✎", "手写找字"},
-                {"🎙", "AI录音笔"},
+        String[][][] pages = {
+                {{"🎙", "语音"}, {"☺", "表情"},
+                 {"⌨", "键盘选择"}, {"▦", "定制工具栏"},
+                 {"▤", "剪贴板"}, {"≡", "常用语"},
+                 {"✎", "手写找字"}, {"123", "数字符号"}},
+                {{"⚙", "设置"}, {"⧉", "复制诊断"},
+                 {"⇄", "切换输入法"}, {"🎙", "麦克风权限"},
+                 {"Y", "打开 YANG"}, {"＋", "高度＋"},
+                 {"－", "高度－"}, {"⌨", "返回键盘"}},
         };
-        Runnable[] actions = {
-                () -> {
-                    backToKeyboard();
-                    startVoice();
-                },
-                () -> switchMode(MODE_EMOJI),
-                () -> switchMode(MODE_KB_SELECT),
-                () -> switchMode(MODE_TOOLBAR_CUSTOM),
-                () -> switchMode(MODE_CLIP),
-                () -> switchMode(MODE_PHRASE),
-                () -> switchMode(MODE_HAND),
-                () -> {
-                    backToKeyboard();
-                    startVoice();
-                },
+        Runnable[][] actions = {
+                {() -> { backToKeyboard(); startVoice(); },
+                 () -> switchMode(MODE_EMOJI),
+                 () -> switchMode(MODE_KB_SELECT),
+                 () -> switchMode(MODE_TOOLBAR_CUSTOM),
+                 () -> switchMode(MODE_CLIP),
+                 () -> switchMode(MODE_PHRASE),
+                 () -> switchMode(MODE_HAND),
+                 () -> switchMode(MODE_NUM)},
+                {() -> switchMode(MODE_SETTINGS),
+                 this::copyDiagnostics,
+                 () -> {
+                     InputMethodManager imm = (InputMethodManager)
+                             getSystemService(INPUT_METHOD_SERVICE);
+                     if (imm != null) imm.showInputMethodPicker();
+                 },
+                 this::openAppSettings,
+                 this::openYang,
+                 () -> { adjustHeight(0.1f); },
+                 () -> { adjustHeight(-0.1f); },
+                 this::backToKeyboard},
         };
+        int page = Math.max(0, Math.min(1, panelPage));
+        PagerLayout pager = new PagerLayout(this);
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
         for (int r = 0; r < 2; r++) {
             LinearLayout row = keyRow();
             for (int c = 0; c < 4; c++) {
                 int index = r * 4 + c;
-                row.addView(functionCard(cards[index][0],
-                        cards[index][1], actions[index]));
+                row.addView(functionCard(pages[page][index][0],
+                        pages[page][index][1],
+                        actions[page][index]));
             }
-            pad.addView(row);
+            grid.addView(row);
         }
-        TextView note = new TextView(this);
-        note.setText("语音/AI录音笔：系统语音识别（离线引擎未接入）"
-                + " · 长按空格也可语音");
-        note.setTextSize(11);
-        note.setTextColor(mutedColor());
-        note.setGravity(Gravity.CENTER);
-        note.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 2));
-        pad.addView(note);
+        pager.addView(grid, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 边缘点按兜底
+        pager.addView(edgeButton("‹", page > 0,
+                () -> flipPanelPage(page - 1)),
+                edgeParams(Gravity.START));
+        pager.addView(edgeButton("›", page < 1,
+                () -> flipPanelPage(page + 1)),
+                edgeParams(Gravity.END));
+        pad.addView(pager);
+        // 页点（可点）
+        LinearLayout dots = new LinearLayout(this);
+        dots.setOrientation(LinearLayout.HORIZONTAL);
+        dots.setGravity(Gravity.CENTER);
+        for (int i = 0; i < 2; i++) {
+            int target = i;
+            TextView dot = new TextView(this);
+            dot.setText(i == page ? "●" : "○");
+            dot.setTextSize(11);
+            dot.setTextColor(i == page ? inkColor()
+                    : mutedColor());
+            dot.setGravity(Gravity.CENTER);
+            dot.setPadding(Ui.dp(this, 14), Ui.dp(this, 4),
+                    Ui.dp(this, 14), Ui.dp(this, 6));
+            dot.setClickable(true);
+            dot.setFocusable(false);
+            dot.setOnClickListener(v -> flipPanelPage(target));
+            dots.addView(dot);
+        }
+        pad.addView(dots);
         return pad;
+    }
+
+    private FrameLayout.LayoutParams edgeParams(int gravity) {
+        FrameLayout.LayoutParams params =
+                new FrameLayout.LayoutParams(Ui.dp(this, 26),
+                        ViewGroup.LayoutParams.MATCH_PARENT);
+        params.gravity = gravity;
+        return params;
+    }
+
+    private TextView edgeButton(String glyph, boolean enabled,
+                                Runnable action) {
+        TextView button = new TextView(this);
+        button.setText(glyph);
+        button.setTextSize(22);
+        button.setTextColor(enabled ? mutedColor()
+                : Ui.withAlpha(mutedColor(), 0x44));
+        button.setGravity(Gravity.CENTER);
+        button.setClickable(enabled);
+        button.setFocusable(false);
+        if (enabled) {
+            button.setOnClickListener(v -> action.run());
+        }
+        return button;
+    }
+
+    private void flipPanelPage(int target) {
+        int clamped = Math.max(0, Math.min(1, target));
+        if (clamped == panelPage) return;
+        int dir = clamped > panelPage ? 1 : -1;
+        panelPage = clamped;
+        ImeAi.diagPanelFlips++;
+        rebuildBody();
+        if (body != null) {
+            body.setTranslationX(dir * Ui.dp(this, 48));
+            body.setAlpha(0.35f);
+            body.animate().translationX(0).alpha(1f)
+                    .setDuration(190).start();
+        }
+    }
+
+    /** 父层拦截横滑翻页；纵向/点击放行给卡片。 */
+    private class PagerLayout extends FrameLayout {
+        private float downX;
+        private float downY;
+        private boolean intercepted;
+
+        PagerLayout(Context context) {
+            super(context);
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = event.getX();
+                    downY = event.getY();
+                    intercepted = false;
+                    return false;
+                case MotionEvent.ACTION_MOVE:
+                    float dx = event.getX() - downX;
+                    float dy = event.getY() - downY;
+                    if (!intercepted
+                            && Math.abs(dx) > Ui.dp(getContext(), 24)
+                            && Math.abs(dx) > Math.abs(dy) * 1.4f) {
+                        intercepted = true;
+                        return true;
+                    }
+                    return intercepted;
+                default:
+                    return false;
+            }
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent event) {
+            if (event.getActionMasked()
+                    == MotionEvent.ACTION_UP && intercepted) {
+                float dx = event.getX() - downX;
+                intercepted = false;
+                if (dx < -Ui.dp(getContext(), 36)) {
+                    flipPanelPage(panelPage + 1);
+                } else if (dx > Ui.dp(getContext(), 36)) {
+                    flipPanelPage(panelPage - 1);
+                }
+                return true;
+            }
+            if (event.getActionMasked()
+                    == MotionEvent.ACTION_CANCEL) {
+                intercepted = false;
+            }
+            return true;
+        }
+    }
+
+    private void copyDiagnostics() {
+        try {
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(ClipData.newPlainText(
+                        "yang-ime", ImeAi.diagnostics()
+                                + " 版本=6.4 键盘=" + kbType
+                                + " 模式=" + mode
+                                + " 面板页=" + panelPage));
+            }
+            statusText = "诊断已复制";
+            toast("诊断已复制");
+        } catch (Throwable e) {
+            statusText = "复制诊断失败";
+            toast("复制诊断失败");
+        }
+        updateCandidates();
     }
 
     private View functionCard(String icon, String label,
@@ -1474,17 +1658,12 @@ public class YangImeService extends InputMethodService {
         LinearLayout pad = new LinearLayout(this);
         pad.setOrientation(LinearLayout.VERTICAL);
         pad.addView(panelHeader("键盘选择"));
-        String[][] options = {
-                {"九宫格（9键）", "拼音九宫格，默认"},
-                {"26键", "全键盘拼音"},
-                {"英文", "26键英文"},
-        };
+        String[] options = {"九宫格", "26键", "英文"};
         for (int i = 0; i < options.length; i++) {
             int type = i;
             LinearLayout row = keyRow();
             row.addView(key((kbType == type ? "● " : "○ ")
-                            + options[i][0] + "   "
-                            + options[i][1],
+                            + options[i],
                     1f, kbType == type ? KEY_ACCENT : KEY_WHITE,
                     () -> {
                         kbType = type;
@@ -1495,20 +1674,13 @@ public class YangImeService extends InputMethodService {
                     }));
             pad.addView(row);
         }
-        TextView note = new TextView(this);
-        note.setText("选择会保存，下次打开键盘保持");
-        note.setTextSize(11);
-        note.setTextColor(mutedColor());
-        note.setGravity(Gravity.CENTER);
-        note.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 2));
-        pad.addView(note);
         return pad;
     }
 
     private View toolbarCustomPanel() {
         LinearLayout pad = new LinearLayout(this);
         pad.setOrientation(LinearLayout.VERTICAL);
-        pad.addView(panelHeader("定制工具栏（点选增减）"));
+        pad.addView(panelHeader("定制工具栏"));
         ScrollView scroll = new ScrollView(this);
         scroll.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1535,13 +1707,6 @@ public class YangImeService extends InputMethodService {
         }
         scroll.addView(list);
         pad.addView(scroll);
-        TextView note = new TextView(this);
-        note.setText("左上展开与右上收起固定显示 · 修改即时保存");
-        note.setTextSize(11);
-        note.setTextColor(mutedColor());
-        note.setGravity(Gravity.CENTER);
-        note.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 2));
-        pad.addView(note);
         return pad;
     }
 
@@ -1822,6 +1987,8 @@ public class YangImeService extends InputMethodService {
                             hapticsEnabled).apply();
                     rebuildBody();
                 }));
+        feel.addView(key("复制诊断", 1.5f, KEY_WHITE,
+                this::copyDiagnostics));
         feel.addView(key("清除选词学习", 1.5f, KEY_WHITE, () -> {
             learned.clear();
             learningVersion++;
@@ -1843,11 +2010,7 @@ public class YangImeService extends InputMethodService {
         LinearLayout section = new LinearLayout(this);
         section.setOrientation(LinearLayout.VERTICAL);
         TextView header = new TextView(this);
-        header.setText("离线语音模型（按需下载，不占安装包）· "
-                + voiceModels.engineDescription()
-                + " · 可用空间"
-                + VoiceModelManager.formatBytes(
-                        voiceModels.freeBytes()));
+        header.setText("离线语音模型");
         header.setTextSize(12);
         header.setTextColor(mutedColor());
         header.setPadding(Ui.dp(this, 6), Ui.dp(this, 10),
@@ -1864,13 +2027,6 @@ public class YangImeService extends InputMethodService {
                     3f, selected ? KEY_ACCENT : KEY_WHITE,
                     () -> voiceModels.select(id)));
             section.addView(title);
-            TextView detail = new TextView(this);
-            detail.setText(spec.tagline);
-            detail.setTextSize(11);
-            detail.setTextColor(mutedColor());
-            detail.setPadding(Ui.dp(this, 8), 0,
-                    Ui.dp(this, 8), Ui.dp(this, 2));
-            section.addView(detail);
             LinearLayout actions = keyRow();
             if (voiceModels.isBusy(id)) {
                 actions.addView(key("取消", 1f, KEY_WHITE,
@@ -2117,7 +2273,10 @@ public class YangImeService extends InputMethodService {
             ic.beginBatchEdit();
             boolean ok = ic.commitText(text, 1);
             ic.endBatchEdit();
-            if (ok) return;
+            if (ok) {
+                noteCommitted(text);
+                return;
+            }
             if (sendAsKeyEvents(ic, text)) return;
             statusText = "当前输入框拒绝上屏";
             updateCandidates();
@@ -2175,6 +2334,16 @@ public class YangImeService extends InputMethodService {
         }
     }
 
+    private void commitEnglish(String candidate) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic != null && currentWord.length() > 0) {
+            ic.deleteSurroundingText(currentWord.length(), 0);
+        }
+        currentWord.setLength(0);
+        commit(candidate + " ");
+        updateCandidates();
+    }
+
     private void updateCandidates() {
         if (candidateRow == null || statusView == null) return;
         candidateRow.removeAllViews();
@@ -2192,7 +2361,7 @@ public class YangImeService extends InputMethodService {
                     currentCandidates();
             for (int i = 0; i < candidates.size(); i++) {
                 ImeEngine.Candidate candidate = candidates.get(i);
-                candidateRow.addView(candidateChip(candidate.text,
+                candidateRow.addView(candidateChip(candidate.text + (candidate.corrected ? "✎" : ""),
                         i == 0,
                         () -> commitCandidate(candidate)));
             }
@@ -2203,7 +2372,7 @@ public class YangImeService extends InputMethodService {
                     currentCandidates();
             for (int i = 0; i < candidates.size(); i++) {
                 ImeEngine.Candidate candidate = candidates.get(i);
-                candidateRow.addView(candidateChip(candidate.text,
+                candidateRow.addView(candidateChip(candidate.text + (candidate.corrected ? "✎" : ""),
                         i == 0,
                         () -> commitCandidate(candidate)));
             }
@@ -2217,16 +2386,22 @@ public class YangImeService extends InputMethodService {
             for (int i = 0; i < candidates.size(); i++) {
                 String candidate = candidates.get(i);
                 candidateRow.addView(candidateChip(candidate,
-                        i == 0, () -> {
-                            InputConnection ic =
-                                    getCurrentInputConnection();
-                            if (ic != null
-                                    && currentWord.length() > 0) {
-                                ic.deleteSurroundingText(
-                                        currentWord.length(), 0);
-                            }
-                            currentWord.setLength(0);
-                            commit(candidate + " ");
+                        i == 0, () -> commitEnglish(candidate)));
+            }
+            for (String fix : ImeAi.englishCorrections(
+                    currentWord.toString())) {
+                if (candidates.contains(fix)) continue;
+                candidateRow.addView(candidateChip(fix + "✎",
+                        false, () -> commitEnglish(fix)));
+            }
+        } else if (hasAssociation()) {
+            status = "⌃ " + lastCommitted;
+            for (String word : ImeAi.nextWords(lastCommitted)) {
+                candidateRow.addView(candidateChip(word, false,
+                        () -> {
+                            ImeAi.diagAssociations++;
+                            learnWord(word);
+                            commit(word);
                             updateCandidates();
                         }));
             }
@@ -2326,6 +2501,229 @@ public class YangImeService extends InputMethodService {
         return chip;
     }
 
+    // ------------------------------------------------------------ voice bar
+
+    /**
+     * 语音实时条（输入框上方）：partial 大字实时显示 +
+     * 波形 + 一键修正/原文、标点、同音备选、重说、上屏。
+     * 无长说明文字。
+     */
+    private LinearLayout buildVoiceBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setBackground(keyBg(KEY_WHITE, 14));
+        bar.setElevation(Ui.dp(this, 1));
+        int pad = Ui.dp(this, 10);
+        bar.setPadding(pad, Ui.dp(this, 8), pad, Ui.dp(this, 8));
+        LinearLayout.LayoutParams barParams =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        barParams.setMargins(Ui.dp(this, 3), Ui.dp(this, 3),
+                Ui.dp(this, 3), Ui.dp(this, 3));
+        bar.setLayoutParams(barParams);
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        voiceTextView = new TextView(this);
+        voiceTextView.setTextSize(19);
+        voiceTextView.setTextColor(inkColor());
+        voiceTextView.setMaxLines(3);
+        voiceTextView.setEllipsize(
+                android.text.TextUtils.TruncateAt.START);
+        top.addView(voiceTextView, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        voiceWaveView = new WaveView(this);
+        top.addView(voiceWaveView, new LinearLayout.LayoutParams(
+                Ui.dp(this, 64), Ui.dp(this, 34)));
+        bar.addView(top);
+        HorizontalScrollView altScroll =
+                new HorizontalScrollView(this);
+        altScroll.setHorizontalScrollBarEnabled(false);
+        voiceAltRow = new LinearLayout(this);
+        voiceAltRow.setOrientation(LinearLayout.HORIZONTAL);
+        altScroll.addView(voiceAltRow);
+        bar.addView(altScroll);
+        voiceActionRow = new LinearLayout(this);
+        voiceActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        voiceActionRow.setGravity(Gravity.CENTER_VERTICAL);
+        bar.addView(voiceActionRow);
+        return bar;
+    }
+
+    private TextView voiceChip(String label, boolean accent,
+                               Runnable action) {
+        TextView chip = new TextView(this);
+        chip.setText(label);
+        chip.setTextSize(14);
+        chip.setTextColor(accent ? 0xFF0B6B4A : inkColor());
+        chip.setGravity(Gravity.CENTER);
+        chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 7),
+                Ui.dp(this, 12), Ui.dp(this, 7));
+        int style = accent ? KEY_ACCENT : KEY_GREY;
+        chip.setBackground(keyBg(style, 999));
+        LinearLayout.LayoutParams params =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.setMargins(Ui.dp(this, 3), Ui.dp(this, 4),
+                Ui.dp(this, 3), Ui.dp(this, 2));
+        chip.setLayoutParams(params);
+        chip.setClickable(true);
+        chip.setFocusable(false);
+        chip.setOnClickListener(v -> action.run());
+        attachPressFeedback(chip, style, 999);
+        return chip;
+    }
+
+    private String voiceShownText() {
+        return voiceShowRaw ? voiceRaw : voiceDraft;
+    }
+
+    private void refreshVoiceBar() {
+        if (voiceTextView == null) return;
+        String shown = voiceShownText();
+        voiceTextView.setText(shown.isEmpty()
+                ? (listening ? "请说话…" : "") : shown);
+        if (voiceWaveView != null) {
+            voiceWaveView.setVisibility(listening
+                    ? View.VISIBLE : View.GONE);
+        }
+        voiceAltRow.removeAllViews();
+        if (!voiceShowRaw && !voiceDraft.isEmpty()) {
+            for (Map.Entry<Integer, String> e
+                    : ImeAi.homophoneAlts(voiceDraft).entrySet()) {
+                int pos = e.getKey();
+                char from = voiceDraft.charAt(pos);
+                for (int i = 0; i < e.getValue().length(); i++) {
+                    char to = e.getValue().charAt(i);
+                    voiceAltRow.addView(voiceChip(
+                            from + "→" + to, false, () -> {
+                                voiceDraft = voiceDraft.substring(0, pos)
+                                        + to + voiceDraft.substring(pos + 1);
+                                updateVoicePreview();
+                                refreshVoiceBar();
+                            }));
+                }
+            }
+        }
+        voiceActionRow.removeAllViews();
+        voiceActionRow.addView(voiceChip(
+                voiceShowRaw ? "修正版" : "原文", false, () -> {
+                    voiceShowRaw = !voiceShowRaw;
+                    updateVoicePreview();
+                    refreshVoiceBar();
+                }));
+        voiceActionRow.addView(voiceChip("标点", false, () -> {
+            String text = voiceDraft.replaceAll("[。？！，]$", "");
+            String[] marks = {"。", "？", "！", "，"};
+            String current = voiceDraft.length() > text.length()
+                    ? voiceDraft.substring(text.length()) : "";
+            int next = 0;
+            for (int i = 0; i < marks.length; i++) {
+                if (marks[i].equals(current)) next = (i + 1) % marks.length;
+            }
+            voiceDraft = text + marks[next];
+            voiceShowRaw = false;
+            updateVoicePreview();
+            refreshVoiceBar();
+        }));
+        voiceActionRow.addView(voiceChip("重说", false, () -> {
+            clearVoicePreview();
+            voiceRaw = "";
+            voiceDraft = "";
+            voiceShowRaw = false;
+            if (listening) {
+                destroyRecognizer();
+                listening = false;
+            }
+            startVoice();
+        }));
+        View spacer = new View(this);
+        voiceActionRow.addView(spacer,
+                new LinearLayout.LayoutParams(0, 1, 1f));
+        if (listening) {
+            voiceActionRow.addView(voiceChip("停止", false,
+                    () -> stopVoice(false)));
+        } else {
+            voiceActionRow.addView(voiceChip("关闭", false, () -> {
+                clearVoicePreview();
+                voiceRaw = "";
+                voiceDraft = "";
+                updateCandidates();
+            }));
+        }
+        voiceActionRow.addView(voiceChip("上屏", true,
+                this::commitVoiceDraft));
+    }
+
+    private void updateVoicePreview() {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || hasBuffer()) return;
+        try {
+            if (ic.setComposingText(voiceShownText(), 1)) {
+                voicePreview = true;
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void commitVoiceDraft() {
+        String text = voiceShownText();
+        if (text == null || text.isEmpty()) {
+            statusText = "没有可上屏的语音文字";
+            updateCandidates();
+            return;
+        }
+        if (listening) {
+            voiceCommitOnResult = true;
+            stopVoice(true);
+            return;
+        }
+        boolean wasPreview = voicePreview;
+        voicePreview = false;
+        voiceRaw = "";
+        voiceDraft = "";
+        voiceShowRaw = false;
+        if (hasBuffer()) clearBuffers();
+        InputConnection ic = getCurrentInputConnection();
+        boolean done = false;
+        if (wasPreview && ic != null) {
+            ic.beginBatchEdit();
+            done = ic.commitText(text, 1);
+            ic.endBatchEdit();
+        }
+        if (!done) {
+            clearVoicePreview();
+            commit(text);
+        } else {
+            noteCommitted(text);
+        }
+        learnWord(text.length() <= 8 ? text : "");
+        statusText = "";
+        rebuildToolbar();
+        updateCandidates();
+    }
+
+    private void noteCommitted(String text) {
+        if (text == null || text.isEmpty()) return;
+        String trimmed = text.replaceAll("[。？！，、,.!?\\s]+$", "");
+        if (trimmed.isEmpty()) {
+            lastCommitted = "";
+            return;
+        }
+        lastCommitted = trimmed.length() > 4
+                ? trimmed.substring(trimmed.length() - 4)
+                : trimmed;
+    }
+
+    private boolean hasAssociation() {
+        return !hasBuffer() && !listening
+                && statusText.isEmpty()
+                && (mode == MODE_PINYIN || mode == MODE_EN)
+                && !ImeAi.nextWords(lastCommitted).isEmpty();
+    }
+
     // ------------------------------------------------------------ voice
 
     private void toggleVoice() {
@@ -2392,6 +2790,10 @@ public class YangImeService extends InputMethodService {
     private void startVoice() {
         voiceRetryUsed = false;
         voiceForceRegular = false;
+        voiceCommitOnResult = false;
+        voiceShowRaw = false;
+        voiceRaw = "";
+        voiceDraft = "";
         startVoiceInternal();
     }
 
@@ -2416,9 +2818,8 @@ public class YangImeService extends InputMethodService {
         boolean regularAvailable = SpeechRecognizer
                 .isRecognitionAvailable(this);
         if (!onDeviceAvailable && !regularAvailable) {
-            statusText = "系统语音识别不可用（无识别服务），"
-                    + "先用键盘输入";
-            toast("系统语音识别不可用（离线引擎未接入）");
+            statusText = "系统语音识别不可用";
+            toast("系统语音识别不可用");
             updateCandidates();
             return;
         }
@@ -2452,6 +2853,9 @@ public class YangImeService extends InputMethodService {
             @Override
             public void onRmsChanged(float rmsdB) {
                 if (waveView != null) waveView.setLevel(rmsdB);
+                if (voiceWaveView != null) {
+                    voiceWaveView.setLevel(rmsdB);
+                }
             }
 
             @Override
@@ -2468,7 +2872,10 @@ public class YangImeService extends InputMethodService {
             public void onError(int error) {
                 listening = false;
                 spaceVoiceActive = false;
-                clearVoicePreview();
+                if (voiceDraft.isEmpty()) {
+                    clearVoicePreview();
+                    voiceRaw = "";
+                }
                 destroyRecognizer();
                 // On-device recognizer without a zh model:
                 // fall back to the regular service once.
@@ -2479,7 +2886,7 @@ public class YangImeService extends InputMethodService {
                                 .ERROR_LANGUAGE_NOT_SUPPORTED)) {
                     voiceRetryUsed = true;
                     voiceForceRegular = true;
-                    statusText = "离线识别不可用，切换系统语音…";
+                    statusText = "切换系统语音…";
                     updateCandidates();
                     startVoiceInternal();
                     return;
@@ -2494,41 +2901,47 @@ public class YangImeService extends InputMethodService {
                             450);
                     return;
                 }
-                statusText = voiceErrorText(error);
+                statusText = voiceDraft.isEmpty()
+                        ? voiceErrorText(error) : "";
+                if (!voiceDraft.isEmpty()) {
+                    toast(voiceErrorText(error));
+                }
                 rebuildToolbar();
                 updateCandidates();
             }
 
             @Override
             public void onResults(Bundle results) {
+                boolean commitNow = voiceCommitOnResult
+                        || spaceVoiceActive;
                 listening = false;
                 spaceVoiceActive = false;
+                voiceCommitOnResult = false;
                 ArrayList<String> texts = results == null ? null
                         : results.getStringArrayList(
                                 SpeechRecognizer.RESULTS_RECOGNITION);
                 statusText = "";
                 if (texts != null && !texts.isEmpty()
                         && !texts.get(0).trim().isEmpty()) {
-                    String text = texts.get(0).trim();
-                    if (hasBuffer()) clearBuffers();
-                    InputConnection ic =
-                            getCurrentInputConnection();
-                    if (voicePreview && ic != null) {
-                        // Final text replaces the live preview.
-                        voicePreview = false;
-                        ic.beginBatchEdit();
-                        boolean ok = ic.commitText(text, 1);
-                        ic.endBatchEdit();
-                        if (!ok) commit(text);
-                    } else {
-                        voicePreview = false;
-                        commit(text);
+                    voiceRaw = texts.get(0).trim();
+                    voiceDraft = ImeAi.voiceCorrect(voiceRaw);
+                    voiceShowRaw = false;
+                    updateVoicePreview();
+                    destroyRecognizer();
+                    if (commitNow) {
+                        // 松手上屏修正版
+                        commitVoiceDraft();
+                        return;
                     }
-                } else {
+                    // 工具栏语音：停在实时条，可一键修改再上屏
+                } else if (voiceDraft.isEmpty()) {
                     clearVoicePreview();
+                    voiceRaw = "";
                     statusText = "没听清，再试一次";
+                    destroyRecognizer();
+                } else {
+                    destroyRecognizer();
                 }
-                destroyRecognizer();
                 rebuildToolbar();
                 updateCandidates();
             }
@@ -2540,20 +2953,12 @@ public class YangImeService extends InputMethodService {
                                 SpeechRecognizer.RESULTS_RECOGNITION);
                 if (texts != null && !texts.isEmpty()
                         && !texts.get(0).trim().isEmpty()) {
-                    String partial = texts.get(0).trim();
-                    statusText = partial;
-                    // Live preview in the editor as composing
-                    // text; replaced by the final result.
-                    InputConnection ic =
-                            getCurrentInputConnection();
-                    if (ic != null && !hasBuffer()) {
-                        try {
-                            if (ic.setComposingText(partial, 1)) {
-                                voicePreview = true;
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                    }
+                    ImeAi.diagVoicePartials++;
+                    voiceRaw = texts.get(0).trim();
+                    voiceDraft = ImeAi.voiceCorrect(voiceRaw);
+                    statusText = "";
+                    updateVoicePreview();
+                    refreshVoiceBar();
                     updateCandidates();
                 }
             }
@@ -2585,11 +2990,7 @@ public class YangImeService extends InputMethodService {
             boolean offlineReady = voiceModels.isReady(
                     voiceModels.selectedId())
                     && VoiceModelManager.RUNTIME_LINKED;
-            statusText = offlineReady
-                    ? "请说话…"
-                    : recognizerOnDevice
-                            ? "请说话…（端侧识别）"
-                            : "请说话…（系统语音）";
+            statusText = "请说话…";
             rebuildToolbar();
             updateCandidates();
         } catch (Throwable e) {
@@ -2631,8 +3032,13 @@ public class YangImeService extends InputMethodService {
         }
     }
 
-    /** Stop and let the recognizer deliver its result. */
     private void stopVoice() {
+        stopVoice(false);
+    }
+
+    /** Stop; commitOnResult=松手上屏修正版，否则停实时条编辑。 */
+    private void stopVoice(boolean commitOnResult) {
+        voiceCommitOnResult = commitOnResult;
         // Released almost immediately (short long-press):
         // give the recognizer a moment or it errors NO_MATCH
         // before hearing anything.
@@ -2665,6 +3071,7 @@ public class YangImeService extends InputMethodService {
         handler.removeCallbacks(voiceWatchdog);
         handler.removeCallbacks(voiceStopTimeout);
         if (waveView != null) waveView.reset();
+        if (voiceWaveView != null) voiceWaveView.reset();
         if (recognizer != null) {
             try {
                 recognizer.cancel();
