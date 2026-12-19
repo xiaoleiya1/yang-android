@@ -26,7 +26,7 @@ final class ImeAi {
     static int diagAssociations;
 
     static String diagnostics() {
-        return "YANG输入法7.1诊断 纠错候选=" + diagCorrections
+        return "YANG输入法7.2诊断 纠错候选=" + diagCorrections
                 + " 语音partial=" + diagVoicePartials
                 + " 语音修正=" + diagVoiceFixes
                 + " 面板翻页=" + diagPanelFlips

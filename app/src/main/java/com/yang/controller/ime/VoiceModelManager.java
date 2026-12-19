@@ -196,8 +196,9 @@ public final class VoiceModelManager {
     // ------------------------------------------------------------ 选择/状态
 
     public String selectedId() {
-        String id = prefs.getString("voice_model", ID_SENSEVOICE);
-        return ID_ZIPFORMER.equals(id) ? ID_ZIPFORMER : ID_SENSEVOICE;
+        // 7.2 只推一个推荐模型：Zipformer 极速。
+        // SenseVoice 下载代码保留但不再展示/选用。
+        return ID_ZIPFORMER;
     }
 
     public void select(String id) {

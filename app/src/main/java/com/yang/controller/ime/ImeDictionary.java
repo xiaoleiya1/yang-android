@@ -337,7 +337,7 @@ final class ImeDictionary {
         p("zhuomian", "桌面"); p("zhuti", "主题"); p("bizhi", "壁纸");
         p("lingsheng", "铃声"); p("tongzhilan", "通知栏"); p("zhuangtailan", "状态栏");
         p("xiala", "下拉"); p("shanghua", "上滑"); p("dianji", "点击");
-        p("changan", "长按"); p("shuangji", "双击"); p("suofang", "缩放");
+        p("changan", "长按"); p("shuangji", "双击"); p("shuangpin", "双拼"); p("wubi", "五笔"); p("suofang", "缩放");
         p("jietu", "截图"); p("luping", "录屏"); p("fenping", "分屏");
         p("xiaochuang", "小窗"); p("xuanfuchuang", "悬浮窗"); p("houtai", "后台");
         p("qingtai", "前台"); p("kaiguan", "开关"); p("shezhi", "设置");

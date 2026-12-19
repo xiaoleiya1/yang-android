@@ -10,7 +10,6 @@ import android.content.pm.PackageManager;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.Typeface;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.GradientDrawable;
@@ -44,7 +43,6 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import com.yang.controller.MainActivity;
 import com.yang.controller.Ui;
 
 import org.json.JSONArray;
@@ -60,7 +58,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * YANG 输入法 7.1 — same visual spec as iOS: light grey base
+ * YANG 输入法 7.2 — same visual spec as iOS: light grey base
  * (#E9EBEF), white rounded keys, grey function keys
  * (#D3D7DE), radius 10, light shadow. Default keyboard is
  * the 9-key (T9) pad (left punctuation column, 3x3 letter
@@ -110,15 +108,16 @@ public class YangImeService extends InputMethodService {
     private static final int MODE_EMOJI = 3;
     private static final int MODE_CLIP = 4;
     private static final int MODE_PHRASE = 5;
-    private static final int MODE_HAND = 6;
     private static final int MODE_SETTINGS = 7;
     private static final int MODE_PANEL = 8;
     private static final int MODE_KB_SELECT = 9;
-    private static final int MODE_TOOLBAR_CUSTOM = 10;
+    private static final int MODE_CUSTOM_SYMBOL = 11;
 
     private static final int KB_T9 = 0;
     private static final int KB_QWERTY = 1;
     private static final int KB_EN = 2;
+    private static final int KB_WUBI = 3;
+    private static final int KB_SHUANGPIN = 4;
 
     private static final int LAYOUT_NORMAL = 0;
     private static final int LAYOUT_LEFT = 1;
@@ -130,18 +129,19 @@ public class YangImeService extends InputMethodService {
     private static final int KEY_ACCENT = 2;
 
     /** Customizable toolbar tools: id, glyph, label. */
+    // 7.2 功能卡全集：默认都在功能面板，长按卡片
+    // 固定到工具栏（固定后面板里不再重复显示）。
+    // 手写已删，YANG 跳转卡已删。
     private static final String[][] TOOLS = {
-            {"yang", "Y", "YANG 跳转"},
             {"voice", "🎙", "语音"},
             {"emoji", "☺", "表情"},
             {"clip", "▤", "剪贴板"},
             {"phrase", "≡", "常用语"},
-            {"hand", "✎", "手写找字"},
             {"kbselect", "⌨", "键盘选择"},
-            // 7.1 合并重复入口：数字符号走键盘 123 键，
-            // 设置走面板「调节」，工具栏不再重复放。
+            {"settings", "⚙", "设置"},
     };
-    private static final String DEFAULT_TOOLS = "yang,voice,emoji,clip";
+    // 工具栏默认只有左上菜单 + 右上收起，中间不放按钮。
+    private static final String DEFAULT_TOOLS = "";
 
     private SharedPreferences prefs;
     private int mode = MODE_PINYIN;
@@ -202,8 +202,8 @@ public class YangImeService extends InputMethodService {
             listening = false;
             spaceVoiceActive = false;
             if (voiceDraft.isEmpty()) {
-                clearVoicePreview();
                 voiceRaw = "";
+                voiceInserted = "";
                 statusText = "语音识别无结果，再试一次";
             } else {
                 statusText = "";
@@ -226,19 +226,19 @@ public class YangImeService extends InputMethodService {
     private final ClipboardManager.OnPrimaryClipChangedListener
             clipListener = this::rememberClipboard;
 
-    private HandView handView;
     private int panelPage;
+    private int emojiCategory;
+    /** 语音已直接插入输入框的文字（partial 先删后插）。 */
+    private String voiceInserted = "";
+    private boolean voiceCancelled;
+    private LinearLayout voiceOverlay;
+    private TextView voiceOverlayText;
+    private WaveView voiceOverlayWave;
     private String lastCommitted = "";
     private LinearLayout voiceBar;
     private TextView voiceTextView;
     private LinearLayout voiceActionRow;
-    private LinearLayout voiceAltRow;
-    private WaveView voiceWaveView;
-    private boolean voiceShowRaw;
-    /** 用户已一键改过草稿：partial 不再覆盖。 */
-    private boolean voiceEdited;
     private boolean voiceCommitOnResult;
-    private String handComponent = "";
 
     // ------------------------------------------------------------ lifecycle
 
@@ -319,6 +319,8 @@ public class YangImeService extends InputMethodService {
         clearVoicePreview();
         voiceRaw = "";
         voiceDraft = "";
+        voiceInserted = "";
+        voiceCancelled = false;
         stopVoice();
         clearBuffers();
         super.onFinishInputView(finishingInput);
@@ -403,6 +405,18 @@ public class YangImeService extends InputMethodService {
 
     private int baseColor() {
         return dark() ? 0xFF1C1E22 : 0xFFE9EBEF;
+    }
+
+    /** 键盘底部统一微渐变：一整块上浅下稍深，不分段。 */
+    private GradientDrawable baseBg() {
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                dark() ? new int[]{0xFF1C1E22, 0xFF131519}
+                        : new int[]{0xFFE9EBEF, 0xFFD6DAE1});
+        if (layoutMode == LAYOUT_FLOAT) {
+            bg.setCornerRadius(Ui.dp(this, 24));
+        }
+        return bg;
     }
 
     private int whiteKeyColor() {
@@ -513,12 +527,7 @@ public class YangImeService extends InputMethodService {
         outer.setBackgroundColor(Color.TRANSPARENT);
         inner = new LinearLayout(this);
         inner.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(baseColor());
-        if (layoutMode == LAYOUT_FLOAT) {
-            bg.setCornerRadius(Ui.dp(this, 24));
-        }
-        inner.setBackground(bg);
+        inner.setBackground(baseBg());
         int pad = Ui.dp(this, 5);
         inner.setPadding(pad, pad, pad, pad);
 
@@ -633,6 +642,14 @@ public class YangImeService extends InputMethodService {
         inner.addView(body);
 
         outer.addView(inner, innerParams());
+        voiceOverlay = buildVoiceOverlay();
+        voiceOverlay.setVisibility(View.GONE);
+        FrameLayout.LayoutParams overlayParams =
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        Ui.dp(this, 300));
+        overlayParams.gravity = Gravity.BOTTOM;
+        outer.addView(voiceOverlay, overlayParams);
         refreshAll();
         return outer;
     }
@@ -665,25 +682,40 @@ public class YangImeService extends InputMethodService {
     }
 
     private boolean isPanelMode() {
-        return mode == MODE_PANEL || mode == MODE_KB_SELECT
-                || mode == MODE_TOOLBAR_CUSTOM;
+        return mode == MODE_PANEL || mode == MODE_KB_SELECT;
     }
 
     private void updateChrome() {
         if (toolbarScrollView == null || candidateBar == null) {
             return;
         }
-        boolean voiceVisible = listening
-                || !voiceDraft.isEmpty() || !voiceRaw.isEmpty();
+        // 7.2 语音：识别中全键盘动画覆盖层；松手后
+        // 文字已在输入框，只留撤回/重说/完成编辑条。
+        boolean voiceVisible = !listening
+                && !voiceDraft.isEmpty();
+        if (voiceOverlay != null) {
+            voiceOverlay.setVisibility(listening
+                    ? View.VISIBLE : View.GONE);
+            if (listening) {
+                if (inner != null && inner.getHeight() > 0) {
+                    ViewGroup.LayoutParams params =
+                            voiceOverlay.getLayoutParams();
+                    params.height = inner.getHeight();
+                    voiceOverlay.setLayoutParams(params);
+                }
+                voiceOverlayText.setText(voiceDraft.isEmpty()
+                        ? "请说话…" : voiceDraft);
+            }
+        }
         if (voiceBar != null) {
             voiceBar.setVisibility(voiceVisible && !isPanelMode()
                     ? View.VISIBLE : View.GONE);
             if (voiceVisible) refreshVoiceBar();
         }
         boolean showCandidates = !isPanelMode() && !voiceVisible
+                && !listening
                 && (hasBuffer() || listening
                         || !statusText.isEmpty()
-                        || mode == MODE_HAND
                         || hasAssociation());
         if (voiceStopView != null) {
             voiceStopView.setVisibility(listening
@@ -702,7 +734,7 @@ public class YangImeService extends InputMethodService {
         // Panel pages carry their own header; the top slot
         // collapses entirely there.
         topBar.setVisibility(isPanelMode() || voiceVisible
-                ? View.GONE : View.VISIBLE);
+                || listening ? View.GONE : View.VISIBLE);
         if (isPanelMode()) {
             chromeInitialized = false;
             return;
@@ -747,9 +779,24 @@ public class YangImeService extends InputMethodService {
 
     private void loadToolbarTools() {
         toolbarTools.clear();
-        String saved = prefs.getString("toolbar_tools", DEFAULT_TOOLS);
+        if (!prefs.contains("toolbar_v72")) {
+            // 7.2 迁移：旧默认工具栏（语音/表情/剪贴板等）
+            // 一次性清空，回到只有菜单+收起；之后长按
+            // 功能卡自行固定。
+            prefs.edit().putBoolean("toolbar_v72", true)
+                    .putString("toolbar_tools", "").apply();
+            return;
+        }
+        String saved = prefs.getString("toolbar_tools",
+                DEFAULT_TOOLS);
         if (saved != null && !saved.isEmpty()) {
-            toolbarTools.addAll(Arrays.asList(saved.split(",")));
+            for (String id : saved.split(",")) {
+                for (String[] tool : TOOLS) {
+                    if (tool[0].equals(id)) {
+                        toolbarTools.add(id);
+                    }
+                }
+            }
         }
     }
 
@@ -769,8 +816,9 @@ public class YangImeService extends InputMethodService {
         toolbarRow.removeAllViews();
         toolbarRow.setMinimumWidth(getResources()
                 .getDisplayMetrics().widthPixels - Ui.dp(this, 20));
-        // Top-left expand button (always): opens the 4x2 panel.
-        toolbarRow.addView(circleButton("⌃", () -> { panelPage = 0; switchMode(MODE_PANEL); }));
+        // 左上菜单：点开功能面板，面板里再点收起。
+        toolbarRow.addView(circleButton("☰",
+                () -> switchMode(MODE_PANEL)));
         for (String[] tool : TOOLS) {
             if (!toolbarTools.contains(tool[0])) continue;
             String id = tool[0];
@@ -789,11 +837,9 @@ public class YangImeService extends InputMethodService {
 
     private void onTool(String id) {
         switch (id) {
-            case "yang":
-                openYang();
-                break;
             case "voice":
-                toggleVoice();
+                backToKeyboard();
+                startVoice();
                 break;
             case "emoji":
                 switchMode(MODE_EMOJI);
@@ -804,11 +850,11 @@ public class YangImeService extends InputMethodService {
             case "phrase":
                 switchMode(MODE_PHRASE);
                 break;
-            case "hand":
-                switchMode(MODE_HAND);
-                break;
             case "kbselect":
                 switchMode(MODE_KB_SELECT);
+                break;
+            case "settings":
+                switchMode(MODE_SETTINGS);
                 break;
             default:
                 break;
@@ -849,16 +895,6 @@ public class YangImeService extends InputMethodService {
         switchMode(kbType == KB_EN ? MODE_EN : MODE_PINYIN);
     }
 
-    private void openYang() {
-        try {
-            Intent intent = new Intent(this, MainActivity.class);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                    | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            startActivity(intent);
-        } catch (Throwable ignored) {
-        }
-    }
-
     // ------------------------------------------------------------ body dispatch
 
     private void rebuildBody() {
@@ -882,9 +918,6 @@ public class YangImeService extends InputMethodService {
             case MODE_PHRASE:
                 body.addView(phrasePad());
                 break;
-            case MODE_HAND:
-                body.addView(handPad());
-                break;
             case MODE_SETTINGS:
                 body.addView(settingsPad());
                 break;
@@ -894,8 +927,8 @@ public class YangImeService extends InputMethodService {
             case MODE_KB_SELECT:
                 body.addView(kbSelectPanel());
                 break;
-            case MODE_TOOLBAR_CUSTOM:
-                body.addView(toolbarCustomPanel());
+            case MODE_CUSTOM_SYMBOL:
+                body.addView(customSymbolPad());
                 break;
             case MODE_EN:
                 body.addView(qwertyPad(true));
@@ -1019,6 +1052,57 @@ public class YangImeService extends InputMethodService {
         return key;
     }
 
+    /** 微调键的边距/高度/字号（九宫格精致缩小用）。 */
+    private TextView tuneKey(TextView key, float marginDp,
+                             float heightDp, float textSize) {
+        LinearLayout.LayoutParams params =
+                (LinearLayout.LayoutParams)
+                        key.getLayoutParams();
+        int margin = Ui.dp(this, marginDp);
+        params.setMargins(margin, margin, margin, margin);
+        params.height = Ui.dp(this, heightDp);
+        key.setLayoutParams(params);
+        if (textSize > 0) key.setTextSize(textSize);
+        return key;
+    }
+
+    /** 左侧字符键：点按上字，下滑直达自定义快捷符号。 */
+    private TextView swipeDownKey(String label, float weight,
+                                  int style, Runnable tap) {
+        TextView key = key(label, weight, style, () -> {
+        });
+        final float[] downY = {0};
+        final boolean[] swiped = {false};
+        key.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downY[0] = event.getY();
+                    swiped[0] = false;
+                    pressVisual(v, style, 10, true);
+                    haptic(v);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (!swiped[0] && event.getY() - downY[0]
+                            > Ui.dp(this, 26)) {
+                        swiped[0] = true;
+                        haptic(v);
+                        switchMode(MODE_CUSTOM_SYMBOL);
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    pressVisual(v, style, 10, false);
+                    if (!swiped[0]) tap.run();
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    pressVisual(v, style, 10, false);
+                    return true;
+                default:
+                    return true;
+            }
+        });
+        return key;
+    }
+
     /** T9 letter-group key: big letters, small digit top-right. */
     private TextView t9Key(String letters, char digit) {
         SpannableString label = new SpannableString(
@@ -1026,9 +1110,9 @@ public class YangImeService extends InputMethodService {
         label.setSpan(new RelativeSizeSpan(0.55f),
                 letters.length() + 1, label.length(),
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        TextView key = key(label, 1.5f, KEY_WHITE,
+        TextView key = key(label, 1.35f, KEY_WHITE,
                 () -> onT9Digit(digit));
-        key.setTextSize(19);
+        tuneKey(key, 4.5f, 50 * heightScale, 17);
         key.setTypeface(Typeface.create("sans-serif-medium",
                 Typeface.NORMAL));
         // Long press commits the digit itself.
@@ -1058,15 +1142,32 @@ public class YangImeService extends InputMethodService {
                     (int) (interval[0] * 0.82f));
             handler.postDelayed(repeat[0], interval[0]);
         };
+        final float[] downY = {0};
+        final boolean[] cleared = {false};
         key.setOnTouchListener((v, event) -> {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     pressVisual(v, style, 10, true);
                     haptic(v);
+                    downY[0] = event.getY();
+                    cleared[0] = false;
                     interval[0] = 110;
                     repeats[0] = 0;
                     onDelete();
                     handler.postDelayed(repeat[0], 420);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    // 上滑删除键：清除整段组字。
+                    if (!cleared[0] && hasBuffer()
+                            && downY[0] - event.getY()
+                                    > Ui.dp(this, 30)) {
+                        cleared[0] = true;
+                        handler.removeCallbacks(repeat[0]);
+                        clearBuffers();
+                        statusText = "";
+                        haptic(v);
+                        updateCandidates();
+                    }
                     return true;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
@@ -1088,12 +1189,17 @@ public class YangImeService extends InputMethodService {
      * 24dp, haptic tick per step) when not composing.
      */
     private TextView spaceKey(float weight) {
-        TextView key = key("🎙 空格", weight, KEY_WHITE, () -> {
-        });
+        String spaceLabel = kbType == KB_WUBI ? "🎙 五笔"
+                : kbType == KB_SHUANGPIN ? "🎙 双拼"
+                : "🎙 空格";
+        TextView key = key(spaceLabel, weight, KEY_WHITE,
+                () -> {
+                });
         key.setTextSize(15);
         final boolean[] longFired = {false};
         final boolean[] sliding = {false};
         final float[] downX = {0};
+        final float[] downY = {0};
         final int[] lastSteps = {0};
         final Runnable longPress = () -> {
             longFired[0] = true;
@@ -1107,12 +1213,23 @@ public class YangImeService extends InputMethodService {
                     longFired[0] = false;
                     sliding[0] = false;
                     downX[0] = event.getX();
+                    downY[0] = event.getY();
                     lastSteps[0] = 0;
                     pressVisual(v, KEY_WHITE, 10, true);
                     haptic(v);
-                    handler.postDelayed(longPress, 350);
+                    // 长按 0.3 秒触发语音。
+                    handler.postDelayed(longPress, 300);
                     return true;
                 case MotionEvent.ACTION_MOVE: {
+                    // 语音中上滑：撤回（停识别+删已插入）。
+                    if (longFired[0] && !voiceCancelled
+                            && downY[0] - event.getY()
+                                    > Ui.dp(this, 60)) {
+                        voiceCancelled = true;
+                        haptic(v);
+                        cancelVoiceWithdraw();
+                        return true;
+                    }
                     float dx = event.getX() - downX[0];
                     int stepPx = Ui.dp(this, 24);
                     if (!longFired[0]
@@ -1137,7 +1254,11 @@ public class YangImeService extends InputMethodService {
                     pressVisual(v, KEY_WHITE, 10, false);
                     if (longFired[0]) {
                         spaceVoiceActive = false;
-                        stopVoice(true);
+                        if (!voiceCancelled) {
+                            // 松手进编辑（撤回/重说/完成），
+                            // 文字已在输入框，不重复上屏。
+                            stopVoice(false);
+                        }
                     } else if (!sliding[0]) {
                         onSpace();
                     }
@@ -1147,7 +1268,7 @@ public class YangImeService extends InputMethodService {
                     pressVisual(v, KEY_WHITE, 10, false);
                     if (longFired[0]) {
                         spaceVoiceActive = false;
-                        stopVoice(true);
+                        if (!voiceCancelled) stopVoice(false);
                     }
                     return true;
                 default:
@@ -1170,6 +1291,8 @@ public class YangImeService extends InputMethodService {
     // ------------------------------------------------------------ T9 pad
 
     private View t9Pad() {
+        // 7.2 九宫格精致缩小：间距加大、侧列收窄、
+        // 字号收小；底行左右等宽对称，空格正中间。
         LinearLayout pad = new LinearLayout(this);
         pad.setOrientation(LinearLayout.VERTICAL);
         String[] leftPunct = {",", "。", "?", "!"};
@@ -1186,38 +1309,57 @@ public class YangImeService extends InputMethodService {
         for (int r = 0; r < 3; r++) {
             LinearLayout row = keyRow();
             String punct = leftPunct[r];
-            row.addView(key(punct, 0.9f, KEY_GREY,
-                    () -> onPunctuation(punct.equals(",")
-                            ? "，" : punct)));
+            // 左标点列下滑直达自定义快捷符号。
+            row.addView(tuneKey(swipeDownKey(punct, 0.72f,
+                    KEY_GREY, () -> onPunctuation(
+                            punct.equals(",") ? "，" : punct)),
+                    4.5f, 50 * heightScale, 15));
             for (int c = 0; c < 3; c++) {
                 row.addView(t9Key(groups[r][c], digits[r][c]));
             }
             if (r == 0) {
-                row.addView(deleteKey(0.9f, KEY_GREY));
+                row.addView(tuneKey(deleteKey(0.72f, KEY_GREY),
+                        4.5f, 50 * heightScale, 16));
             } else if (r == 1) {
-                // 重输: clear the current composition.
-                row.addView(key("重输", 0.9f, KEY_GREY, () -> {
-                    clearBuffers();
-                    statusText = "";
-                    updateCandidates();
-                }));
+                row.addView(tuneKey(key("重输", 0.72f, KEY_GREY,
+                        () -> {
+                            clearBuffers();
+                            statusText = "";
+                            updateCandidates();
+                        }), 4.5f, 50 * heightScale, 14));
             } else {
-                row.addView(key("☺", 0.9f, KEY_GREY,
-                        () -> switchMode(MODE_EMOJI)));
+                row.addView(tuneKey(key("☺", 0.72f, KEY_GREY,
+                        () -> switchMode(MODE_EMOJI)),
+                        4.5f, 50 * heightScale, 16));
             }
             pad.addView(row);
         }
+        pad.addView(bottomRow());
+        return pad;
+    }
+
+    /** 底行：符 | 123 | 空格（正中间）| 中/英 | 换行，
+     *  左右等宽对称，功能键弱化灰键。符键下滑直达
+     *  自定义快捷符号。 */
+    private LinearLayout bottomRow() {
         LinearLayout bottom = keyRow();
-        bottom.addView(key("符号", 0.9f, KEY_GREY,
+        bottom.addView(swipeDownKey("符", 1.0f, KEY_GREY,
                 () -> switchMode(MODE_NUM)));
-        bottom.addView(key("123", 1.5f, KEY_WHITE,
+        bottom.addView(key("123", 1.2f, KEY_GREY,
                 () -> switchMode(MODE_NUM)));
         bottom.addView(spaceKey(3.0f));
-        bottom.addView(key("中/英", 1.0f, KEY_WHITE,
-                () -> switchMode(MODE_EN)));
-        bottom.addView(key("换行", 0.9f, KEY_GREY, this::onEnter));
-        pad.addView(bottom);
-        return pad;
+        boolean english = mode == MODE_EN;
+        bottom.addView(key(english ? "中" : "中/英", 1.2f,
+                KEY_GREY, () -> {
+                    if (english) {
+                        backToKeyboard();
+                    } else {
+                        switchMode(MODE_EN);
+                    }
+                }));
+        bottom.addView(key("换行", 1.0f, KEY_GREY,
+                this::onEnter));
+        return bottom;
     }
 
     private void onT9Digit(char digit) {
@@ -1254,26 +1396,7 @@ public class YangImeService extends InputMethodService {
             if (r == 2) row.addView(deleteKey(1.5f, KEY_GREY));
             pad.addView(row);
         }
-        LinearLayout bottom = keyRow();
-        bottom.addView(key("符号", 1.2f, KEY_GREY,
-                () -> switchMode(MODE_NUM)));
-        bottom.addView(key("123", 1.2f, KEY_WHITE,
-                () -> switchMode(MODE_NUM)));
-        bottom.addView(key(english ? "," : "，", 1f, KEY_WHITE,
-                () -> onPunctuation(english ? "," : "，")));
-        bottom.addView(spaceKey(3.6f));
-        bottom.addView(key(english ? "." : "。", 1f, KEY_WHITE,
-                () -> onPunctuation(english ? "." : "。")));
-        bottom.addView(key(english ? "中" : "中/英", 1.2f,
-                KEY_WHITE, () -> {
-                    if (english) {
-                        backToKeyboard();
-                    } else {
-                        switchMode(MODE_EN);
-                    }
-                }));
-        bottom.addView(key("换行", 1.4f, KEY_GREY, this::onEnter));
-        pad.addView(bottom);
+        pad.addView(bottomRow());
         return pad;
     }
 
@@ -1386,109 +1509,53 @@ public class YangImeService extends InputMethodService {
      * 收不到），页点可点，左右边缘 ‹ › 点按兜底。
      */
     private View functionPanel() {
+        // 7.2 功能面板：已固定到工具栏的卡不在这里
+        // 重复显示；长按卡片固定/取消固定到工具栏。
         LinearLayout pad = new LinearLayout(this);
         pad.setOrientation(LinearLayout.VERTICAL);
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(circleButton("⌃", this::backToKeyboard));
-        View fill = new View(this);
-        top.addView(fill, new LinearLayout.LayoutParams(
-                0, 1, 1f));
-        TextView adjust = new TextView(this);
-        adjust.setText("＋  调节");
-        adjust.setTextSize(15);
-        adjust.setTextColor(inkColor());
-        adjust.setGravity(Gravity.CENTER);
-        adjust.setPadding(Ui.dp(this, 18), Ui.dp(this, 10),
-                Ui.dp(this, 18), Ui.dp(this, 10));
-        adjust.setBackground(keyBg(KEY_WHITE, 999));
-        adjust.setElevation(Ui.dp(this, 1));
-        adjust.setClickable(true);
-        adjust.setFocusable(false);
-        adjust.setOnClickListener(v -> switchMode(MODE_SETTINGS));
-        top.addView(adjust);
+        top.addView(circleButton("☰", this::backToKeyboard));
+        TextView hint = new TextView(this);
+        hint.setText("长按卡片固定到工具栏");
+        hint.setTextSize(13);
+        hint.setTextColor(mutedColor());
+        hint.setPadding(Ui.dp(this, 8), 0, 0, 0);
+        top.addView(hint);
         pad.addView(top);
-
-        // 7.1 面板单页：第二页全是设置页/工具栏的重复
-        // 入口（设置/高度/麦克风/打开YANG/返回键盘），
-        // 已合并删除；数字符号走键盘 123 键，换打开YANG。
-        String[][][] pages = {
-                {{"🎙", "语音"}, {"☺", "表情"},
-                 {"⌨", "键盘选择"}, {"▦", "定制工具栏"},
-                 {"▤", "剪贴板"}, {"≡", "常用语"},
-                 {"✎", "手写找字"}, {"Y", "打开 YANG"}},
-        };
-        Runnable[][] actions = {
-                {() -> { backToKeyboard(); startVoice(); },
-                 () -> switchMode(MODE_EMOJI),
-                 () -> switchMode(MODE_KB_SELECT),
-                 () -> switchMode(MODE_TOOLBAR_CUSTOM),
-                 () -> switchMode(MODE_CLIP),
-                 () -> switchMode(MODE_PHRASE),
-                 () -> switchMode(MODE_HAND),
-                 this::openYang},
-        };
-        int page = 0;
-        panelPage = 0;
-        PagerLayout pager = new PagerLayout(this);
-        LinearLayout grid = new LinearLayout(this);
-        grid.setOrientation(LinearLayout.VERTICAL);
-        for (int r = 0; r < 2; r++) {
+        java.util.List<String[]> cards =
+                new java.util.ArrayList<>();
+        for (String[] tool : TOOLS) {
+            if (!toolbarTools.contains(tool[0])) {
+                cards.add(tool);
+            }
+        }
+        if (cards.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("功能都已固定到工具栏");
+            empty.setTextColor(mutedColor());
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0, Ui.dp(this, 36), 0,
+                    Ui.dp(this, 36));
+            pad.addView(empty);
+            return pad;
+        }
+        for (int r = 0; r * 4 < cards.size(); r++) {
             LinearLayout row = keyRow();
             for (int c = 0; c < 4; c++) {
                 int index = r * 4 + c;
-                row.addView(functionCard(pages[page][index][0],
-                        pages[page][index][1],
-                        actions[page][index]));
+                if (index < cards.size()) {
+                    String[] tool = cards.get(index);
+                    row.addView(functionCard(tool[1], tool[2],
+                            () -> onTool(tool[0]), tool[0]));
+                } else {
+                    row.addView(spacer(1f));
+                }
             }
-            grid.addView(row);
+            pad.addView(row);
         }
-        pager.addView(grid, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        pad.addView(pager);
         return pad;
-    }
-
-    private FrameLayout.LayoutParams edgeParams(int gravity) {
-        FrameLayout.LayoutParams params =
-                new FrameLayout.LayoutParams(Ui.dp(this, 26),
-                        ViewGroup.LayoutParams.MATCH_PARENT);
-        params.gravity = gravity;
-        return params;
-    }
-
-    private TextView edgeButton(String glyph, boolean enabled,
-                                Runnable action) {
-        TextView button = new TextView(this);
-        button.setText(glyph);
-        button.setTextSize(22);
-        button.setTextColor(enabled ? mutedColor()
-                : Ui.withAlpha(mutedColor(), 0x44));
-        button.setGravity(Gravity.CENTER);
-        button.setClickable(enabled);
-        button.setFocusable(false);
-        if (enabled) {
-            button.setOnClickListener(v -> action.run());
-        }
-        return button;
-    }
-
-    private void flipPanelPage(int target) {
-        // 7.1 单页面板，翻页保留为空操作兼容旧调用。
-        int clamped = 0;
-        if (clamped == panelPage) return;
-        int dir = clamped > panelPage ? 1 : -1;
-        panelPage = clamped;
-        ImeAi.diagPanelFlips++;
-        rebuildBody();
-        if (body != null) {
-            body.setTranslationX(dir * Ui.dp(this, 48));
-            body.setAlpha(0.35f);
-            body.animate().translationX(0).alpha(1f)
-                    .setDuration(190).start();
-        }
     }
 
     /** 父层拦截横滑翻页；纵向/点击放行给卡片。 */
@@ -1496,9 +1563,12 @@ public class YangImeService extends InputMethodService {
         private float downX;
         private float downY;
         private boolean intercepted;
+        private final java.util.function.IntConsumer onSwipe;
 
-        PagerLayout(Context context) {
+        PagerLayout(Context context,
+                    java.util.function.IntConsumer onSwipe) {
             super(context);
+            this.onSwipe = onSwipe;
         }
 
         @Override
@@ -1531,9 +1601,9 @@ public class YangImeService extends InputMethodService {
                 float dx = event.getX() - downX;
                 intercepted = false;
                 if (dx < -Ui.dp(getContext(), 36)) {
-                    flipPanelPage(panelPage + 1);
+                    onSwipe.accept(-1);
                 } else if (dx > Ui.dp(getContext(), 36)) {
-                    flipPanelPage(panelPage - 1);
+                    onSwipe.accept(1);
                 }
                 return true;
             }
@@ -1550,7 +1620,7 @@ public class YangImeService extends InputMethodService {
             if (clipboard != null) {
                 clipboard.setPrimaryClip(ClipData.newPlainText(
                         "yang-ime", ImeAi.diagnostics()
-                                + " 版本=7.1 键盘=" + kbType
+                                + " 版本=7.2 键盘=" + kbType
                                 + " 模式=" + mode
                                 + " 面板页=" + panelPage));
             }
@@ -1564,7 +1634,7 @@ public class YangImeService extends InputMethodService {
     }
 
     private View functionCard(String icon, String label,
-                              Runnable action) {
+                              Runnable action, String toolId) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER);
@@ -1574,6 +1644,20 @@ public class YangImeService extends InputMethodService {
         card.setClickable(true);
         card.setFocusable(false);
         card.setOnClickListener(v -> action.run());
+        card.setOnLongClickListener(v -> {
+            haptic(v);
+            if (toolbarTools.contains(toolId)) {
+                toolbarTools.remove(toolId);
+                toast("已取消固定");
+            } else {
+                toolbarTools.add(toolId);
+                toast("已固定到工具栏");
+            }
+            saveToolbarTools();
+            rebuildToolbar();
+            rebuildBody();
+            return true;
+        });
         attachPressFeedback(card, KEY_WHITE, 16);
         TextView iconView = new TextView(this);
         iconView.setText(icon);
@@ -1602,7 +1686,7 @@ public class YangImeService extends InputMethodService {
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(circleButton("⌃", this::backToKeyboard));
+        top.addView(circleButton("☰", this::backToKeyboard));
         TextView titleView = new TextView(this);
         titleView.setText(title);
         titleView.setTextSize(16);
@@ -1613,113 +1697,227 @@ public class YangImeService extends InputMethodService {
     }
 
     private View kbSelectPanel() {
-        LinearLayout pad = new LinearLayout(this);
-        pad.setOrientation(LinearLayout.VERTICAL);
-        pad.addView(panelHeader("键盘选择"));
-        String[] options = {"九宫格", "26键", "英文"};
-        for (int i = 0; i < options.length; i++) {
-            int type = i;
-            LinearLayout row = keyRow();
-            row.addView(key((kbType == type ? "● " : "○ ")
-                            + options[i],
-                    1f, kbType == type ? KEY_ACCENT : KEY_WHITE,
-                    () -> {
-                        kbType = type;
-                        prefs.edit().putInt("kb_type", kbType)
-                                .apply();
-                        clearBuffers();
-                        backToKeyboard();
-                    }));
-            pad.addView(row);
-        }
-        return pad;
-    }
+// 7.2 键盘选择横向一排：九宫格/26键/英文/五笔/双拼。
+LinearLayout pad = new LinearLayout(this);
+pad.setOrientation(LinearLayout.VERTICAL);
+pad.addView(panelHeader("键盘选择"));
+String[] options = {"九宫格", "26键", "英文",
+"五笔", "双拼"};
+LinearLayout row = keyRow();
+for (int i = 0; i < options.length; i++) {
+int type = i;
+TextView option = key((kbType == type? "● ": "")
++ options[i],
+1f, kbType == type? KEY_ACCENT: KEY_WHITE,
+() -> {
+kbType = type;
+prefs.edit().putInt("kb_type", kbType)
+.apply();
+clearBuffers();
+backToKeyboard();
+});
+option.setTextSize(15);
+row.addView(option);
+}
+pad.addView(row);
+View fill = new View(this);
+fill.setLayoutParams(new LinearLayout.LayoutParams(
+ViewGroup.LayoutParams.MATCH_PARENT,
+Ui.dp(this, keyHeightDp() * 2)));
+pad.addView(fill);
+return pad;
+}
 
-    private View toolbarCustomPanel() {
-        LinearLayout pad = new LinearLayout(this);
-        pad.setOrientation(LinearLayout.VERTICAL);
-        pad.addView(panelHeader("定制工具栏"));
-        ScrollView scroll = new ScrollView(this);
-        scroll.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                Ui.dp(this, keyHeightDp() * 4)));
-        LinearLayout list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        for (String[] tool : TOOLS) {
-            String id = tool[0];
-            boolean on = toolbarTools.contains(id);
-            LinearLayout row = keyRow();
-            row.addView(key((on ? "✓ " : "○ ") + tool[1]
-                            + "  " + tool[2],
-                    1f, on ? KEY_ACCENT : KEY_WHITE, () -> {
-                        if (toolbarTools.contains(id)) {
-                            toolbarTools.remove(id);
-                        } else {
-                            toolbarTools.add(id);
-                        }
-                        saveToolbarTools();
-                        rebuildToolbar();
-                        rebuildBody();
-                    }));
-            list.addView(row);
-        }
-        scroll.addView(list);
-        pad.addView(scroll);
-        return pad;
-    }
-
-    // ------------------------------------------------------------ other pads
+ // ------------------------------------------------------------ other pads
 
     private View numberPad() {
-        LinearLayout pad = new LinearLayout(this);
-        pad.setOrientation(LinearLayout.VERTICAL);
-        String[][] rows = {
-                {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
-                {"-", "/", ":", ";", "(", ")", "¥", "&", "@", "\""},
-                {".", ",", "?", "!", "'", "、", "：", "；", "（", "）"},
-        };
-        for (String[] rowLabels : rows) {
-            LinearLayout row = keyRow();
-            for (String label : rowLabels) {
-                row.addView(key(label, 1f, KEY_WHITE,
-                        () -> commit(label)));
-            }
-            pad.addView(row);
-        }
-        LinearLayout bottom = keyRow();
-        bottom.addView(key("返回", 1.4f, KEY_GREY,
-                this::backToKeyboard));
-        bottom.addView(spaceKey(3.4f));
-        bottom.addView(deleteKey(1.4f, KEY_GREY));
-        bottom.addView(key("换行", 1.4f, KEY_GREY, this::onEnter));
-        pad.addView(bottom);
-        return pad;
-    }
+LinearLayout pad = new LinearLayout(this);
+pad.setOrientation(LinearLayout.VERTICAL);
+String[][] rows = {
+{"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
+{"-", "/", ":", ";", "(", ")", "¥", "&", "@", "\""},
+{".", ",", "?", "!", "'", "、", "：", "；", "（", "）"},
+};
+for (String[] rowLabels: rows) {
+LinearLayout row = keyRow();
+for (String label: rowLabels) {
+TextView symbol = key(label, 1f, KEY_WHITE,
+() -> commit(label));
+symbol.setOnLongClickListener(v -> {
+haptic(v);
+addCustomSymbol(label);
+toast("已加入自定义符号");
+return true;
+});
+row.addView(symbol);
+}
+pad.addView(row);
+}
+LinearLayout bottom = keyRow();
+bottom.addView(key("返回", 1.0f, KEY_GREY,
+this::backToKeyboard));
+bottom.addView(key("自定义", 1.2f, KEY_GREY,
+() -> switchMode(MODE_CUSTOM_SYMBOL)));
+bottom.addView(spaceKey(3.0f));
+bottom.addView(deleteKey(1.2f, KEY_GREY));
+bottom.addView(key("换行", 1.0f, KEY_GREY,
+this::onEnter));
+pad.addView(bottom);
+return pad;
+}
+
+/** 自定义快捷符号（左字符下滑直达）：点按上屏，
+* 长按删除；数字符号页长按符号添加。持久化。 */
+private View customSymbolPad() {
+LinearLayout pad = new LinearLayout(this);
+pad.setOrientation(LinearLayout.VERTICAL);
+LinearLayout top = keyRow();
+top.addView(key("返回", 1f, KEY_GREY,
+this::backToKeyboard));
+top.addView(key("自定义符号 · 长按删除", 3f,
+KEY_WHITE, () -> {
+}));
+top.addView(deleteKey(1f, KEY_GREY));
+pad.addView(top);
+java.util.List<String> symbols = customSymbols();
+ScrollView scroll = new ScrollView(this);
+scroll.setLayoutParams(new LinearLayout.LayoutParams(
+ViewGroup.LayoutParams.MATCH_PARENT,
+Ui.dp(this, keyHeightDp() * 3 + 12)));
+LinearLayout grid = new LinearLayout(this);
+grid.setOrientation(LinearLayout.VERTICAL);
+if (symbols.isEmpty()) {
+TextView empty = new TextView(this);
+empty.setText("暂无，在数字符号页长按符号添加");
+empty.setTextColor(mutedColor());
+empty.setGravity(Gravity.CENTER);
+empty.setPadding(0, Ui.dp(this, 28), 0,
+Ui.dp(this, 28));
+grid.addView(empty);
+}
+for (int i = 0; i < symbols.size(); i += 8) {
+LinearLayout row = keyRow();
+for (int j = i; j < Math.min(i + 8,
+symbols.size()); j++) {
+String symbol = symbols.get(j);
+TextView symbolKey = key(symbol, 1f,
+KEY_WHITE, () -> commit(symbol));
+symbolKey.setOnLongClickListener(v -> {
+haptic(v);
+removeCustomSymbol(symbol);
+toast("已删除");
+rebuildBody();
+return true;
+});
+row.addView(symbolKey);
+}
+grid.addView(row);
+}
+scroll.addView(grid);
+pad.addView(scroll);
+return pad;
+}
+
+private java.util.List<String> customSymbols() {
+if (!prefs.contains("custom_symbols")) {
+java.util.List<String> seed =
+new java.util.ArrayList<>(Arrays.asList(
+"★", "♥", "¥", "€", "$", "£",
+"%", "°", "℃", "№", "§", "※",
+"→", "←", "↑", "↓", "·", "—",
+"…", "《", "》", "", "～"));
+saveList("custom_symbols", seed);
+return seed;
+}
+return loadList("custom_symbols");
+}
+
+private void addCustomSymbol(String symbol) {
+java.util.List<String> symbols = customSymbols();
+symbols.remove(symbol);
+symbols.add(0, symbol);
+while (symbols.size() > 64) {
+symbols.remove(symbols.size() - 1);
+}
+saveList("custom_symbols", symbols);
+}
+
+private void removeCustomSymbol(String symbol) {
+java.util.List<String> symbols = customSymbols();
+if (symbols.remove(symbol)) {
+saveList("custom_symbols", symbols);
+}
+}
+
+     private static final String[][] EMOJI_CATS = {
+            {"常用", "😀", "😂", "😊", "😍", "🤔", "😭", "🙏",
+                    "👍", "❤️", "🔥", "🎉", "💯", "👀", "✅",
+                    "❌", "⭐"},
+            {"笑脸", "😀", "😁", "😂", "🤣", "😊", "😍", "😘",
+                    "😎", "🤔", "😅", "😭", "😡", "🥺", "😴",
+                    "🤗", "🙏"},
+            {"手势", "👍", "👎", "👏", "🙌", "💪", "🤝", "👌",
+                    "✌️", "🙏", "👀", "💬", "📌"},
+            {"爱心", "❤️", "💔", "🔥", "⭐", "🎉", "🎁", "💰",
+                    "🌹", "🌸", "🍀", "🧧", "🏆", "🎂", "💯"},
+            {"物品", "📱", "💻", "⌚", "🎧", "📷", "🚗", "🏠",
+                    "🍚", "☕", "🍺", "💰", "🎁"},
+            {"自然", "🌞", "🌙", "☁️", "⚡", "🌹", "🌸", "🍀",
+                    "🐶", "🐱", "😺"},
+    };
 
     private View emojiPad() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                Ui.dp(this, keyHeightDp() * 4 + 12)));
+        // 7.2 表情分类：点分类或左右滑动切换。
         LinearLayout pad = new LinearLayout(this);
         pad.setOrientation(LinearLayout.VERTICAL);
-        for (int i = 0; i < ImeDictionary.EMOJI.length; i += 8) {
+        LinearLayout cats = keyRow();
+        for (int i = 0; i < EMOJI_CATS.length; i++) {
+            int category = i;
+            TextView chip = key(EMOJI_CATS[i][0], 1f,
+                    i == emojiCategory ? KEY_ACCENT : KEY_GREY,
+                    () -> {
+                        emojiCategory = category;
+                        rebuildBody();
+                    });
+            tuneKey(chip, 3f, 38, 14);
+            cats.addView(chip);
+        }
+        pad.addView(cats);
+        String[] items = EMOJI_CATS[emojiCategory];
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 1; i < items.length; i += 8) {
             LinearLayout row = keyRow();
             for (int j = i; j < Math.min(i + 8,
-                    ImeDictionary.EMOJI.length); j++) {
-                String emoji = ImeDictionary.EMOJI[j];
+                    items.length); j++) {
+                String emoji = items[j];
                 row.addView(key(emoji, 1f, KEY_WHITE,
                         () -> commit(emoji)));
             }
-            pad.addView(row);
+            grid.addView(row);
         }
+        PagerLayout pager = new PagerLayout(this, dir -> {
+            int next = emojiCategory - dir;
+            if (next < 0) next = EMOJI_CATS.length - 1;
+            if (next >= EMOJI_CATS.length) next = 0;
+            emojiCategory = next;
+            rebuildBody();
+            if (body != null) {
+                body.setTranslationX(-dir * Ui.dp(this, 40));
+                body.animate().translationX(0)
+                        .setDuration(170).start();
+            }
+        });
+        pager.addView(grid, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        pad.addView(pager);
         LinearLayout bottom = keyRow();
         bottom.addView(key("返回", 1.6f, KEY_GREY,
                 this::backToKeyboard));
         bottom.addView(deleteKey(1.6f, KEY_GREY));
         pad.addView(bottom);
-        scroll.addView(pad);
-        return scroll;
+        return pad;
     }
 
     private View listPad(List<String> items, String emptyText,
@@ -1789,7 +1987,23 @@ public class YangImeService extends InputMethodService {
             updateCandidates();
         }));
         pad.addView(actions);
-        pad.addView(listPad(clipHistory(), "暂无剪贴板记录", false));
+        boolean recording = prefs.getBoolean(
+                "clip_record", true);
+        LinearLayout settings = keyRow();
+        settings.addView(key("记录 " + (recording ? "开" : "关"),
+                1.5f, recording ? KEY_ACCENT : KEY_WHITE, () -> {
+                    prefs.edit().putBoolean("clip_record",
+                            !recording).apply();
+                    rebuildBody();
+                }));
+        settings.addView(key("清空", 1.5f, KEY_WHITE, () -> {
+            prefs.edit().remove("clip_history").apply();
+            rebuildBody();
+        }));
+        pad.addView(settings);
+        pad.addView(listPad(clipHistory(),
+                recording ? "暂无剪贴板记录" : "记录已关",
+                false));
         return pad;
     }
 
@@ -1814,65 +2028,6 @@ public class YangImeService extends InputMethodService {
             if (!items.contains(phrase)) items.add(phrase);
         }
         pad.addView(listPad(items, "暂无常用语（长按删除自加的）", true));
-        return pad;
-    }
-
-    private View handPad() {
-        LinearLayout pad = new LinearLayout(this);
-        pad.setOrientation(LinearLayout.VERTICAL);
-        handView = new HandView(this);
-        handView.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                Ui.dp(this, Math.round(150 * heightScale))));
-        handView.onStroke = this::updateCandidates;
-        pad.addView(handView);
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout chips = new LinearLayout(this);
-        chips.setOrientation(LinearLayout.HORIZONTAL);
-        for (String component : ImeDictionary.COMPONENTS.keySet()) {
-            TextView chip = new TextView(this);
-            chip.setText(component);
-            chip.setTextSize(15);
-            chip.setTextColor(inkColor());
-            chip.setGravity(Gravity.CENTER);
-            chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 7),
-                    Ui.dp(this, 12), Ui.dp(this, 7));
-            chip.setBackground(keyBg(component.equals(handComponent)
-                    ? KEY_ACCENT : KEY_WHITE, 999));
-            LinearLayout.LayoutParams params =
-                    new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT);
-            params.setMargins(Ui.dp(this, 2), Ui.dp(this, 2),
-                    Ui.dp(this, 2), Ui.dp(this, 2));
-            chip.setLayoutParams(params);
-            chip.setClickable(true);
-            chip.setFocusable(false);
-            attachPressFeedback(chip, component.equals(handComponent)
-                    ? KEY_ACCENT : KEY_WHITE, 999);
-            chip.setOnClickListener(v -> {
-                handComponent = component.equals(handComponent)
-                        ? "" : component;
-                rebuildBody();
-                updateCandidates();
-            });
-            chips.addView(chip);
-        }
-        scroll.addView(chips);
-        pad.addView(scroll);
-        LinearLayout actions = keyRow();
-        actions.addView(key("返回", 1.2f, KEY_GREY,
-                this::backToKeyboard));
-        actions.addView(key("清除", 1.2f, KEY_WHITE, () -> {
-            if (handView != null) handView.clear();
-            handComponent = "";
-            rebuildBody();
-            updateCandidates();
-        }));
-        actions.addView(deleteKey(1.2f, KEY_GREY));
-        actions.addView(key("换行", 1.2f, KEY_GREY, this::onEnter));
-        pad.addView(actions);
         return pad;
     }
 
@@ -1910,26 +2065,6 @@ public class YangImeService extends InputMethodService {
         // 7.1 砍冗余：打开YANG/键盘选择/定制工具栏只在
         // 面板（及工具栏）保留一处，设置页不再重复。
         pad.addView(floating);
-        LinearLayout system = keyRow();
-        system.addView(key("输入法设置", 1f, KEY_WHITE, () -> {
-            try {
-                Intent intent = new Intent(
-                        Settings.ACTION_INPUT_METHOD_SETTINGS);
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(intent);
-            } catch (Throwable ignored) {
-            }
-        }));
-        system.addView(key("切换输入法", 1f, KEY_WHITE, () -> {
-            InputMethodManager imm = (InputMethodManager)
-                    getSystemService(INPUT_METHOD_SERVICE);
-            if (imm != null) imm.showInputMethodPicker();
-        }));
-        system.addView(key("麦克风权限", 1f, KEY_WHITE,
-                this::openAppSettings));
-        system.addView(key("返回键盘", 1f, KEY_ACCENT,
-                this::backToKeyboard));
-        pad.addView(system);
         LinearLayout feel = keyRow();
         feel.addView(key("震动反馈 " + (hapticsEnabled
                         ? "开" : "关"), 1.5f,
@@ -1941,6 +2076,8 @@ public class YangImeService extends InputMethodService {
                 }));
         feel.addView(key("复制诊断", 1.5f, KEY_WHITE,
                 this::copyDiagnostics));
+        feel.addView(key("返回键盘", 1.5f, KEY_ACCENT,
+                this::backToKeyboard));
         feel.addView(key("清除选词学习", 1.5f, KEY_WHITE, () -> {
             learned.clear();
             learningVersion++;
@@ -1959,46 +2096,39 @@ public class YangImeService extends InputMethodService {
     }
 
     private View voiceModelSection() {
+        // 7.2 只推一个推荐模型：Zipformer 极速。
         LinearLayout section = new LinearLayout(this);
         section.setOrientation(LinearLayout.VERTICAL);
+        String id = VoiceModelManager.ID_ZIPFORMER;
+        VoiceModelManager.Spec spec =
+                VoiceModelManager.spec(id);
         TextView header = new TextView(this);
-        header.setText("离线语音模型（推理引擎未接入，暂用系统语音）\n"
-                + voiceModels.engineDescription());
-        header.setTextSize(12);
+        header.setText("语音模型（推荐）");
+        header.setTextSize(13);
         header.setTextColor(mutedColor());
         header.setPadding(Ui.dp(this, 6), Ui.dp(this, 10),
                 Ui.dp(this, 6), Ui.dp(this, 2));
         section.addView(header);
-        for (String id : VoiceModelManager.IDS) {
-            VoiceModelManager.Spec spec =
-                    VoiceModelManager.spec(id);
-            boolean selected = id.equals(voiceModels.selectedId());
-            LinearLayout title = keyRow();
-            title.addView(key((selected ? "● " : "○ ")
-                            + spec.title + " "
-                            + voiceModels.stateText(id),
-                    3f, selected ? KEY_ACCENT : KEY_WHITE,
-                    () -> voiceModels.select(id)));
-            section.addView(title);
-            LinearLayout actions = keyRow();
-            if (voiceModels.isBusy(id)) {
-                actions.addView(key("取消", 1f, KEY_WHITE,
-                        () -> voiceModels.cancel()));
-            } else if (voiceModels.isReady(id)) {
-                if (!selected) {
-                    actions.addView(key("选用", 1f, KEY_ACCENT,
-                            () -> voiceModels.select(id)));
-                }
-                actions.addView(key("校验", 1f, KEY_WHITE,
-                        () -> voiceModels.verify(id)));
-                actions.addView(key("删除", 1f, KEY_WHITE,
-                        () -> voiceModels.delete(id)));
-            } else {
-                actions.addView(key("下载", 1f, KEY_ACCENT,
-                        () -> voiceModels.download(id)));
-            }
-            section.addView(actions);
+        LinearLayout title = keyRow();
+        title.addView(key(spec.title + " · " + spec.tagline
+                        + " · " + voiceModels.stateText(id),
+                3f, KEY_ACCENT, () -> {
+                }));
+        section.addView(title);
+        LinearLayout actions = keyRow();
+        if (voiceModels.isBusy(id)) {
+            actions.addView(key("取消", 1f, KEY_WHITE,
+                    () -> voiceModels.cancel()));
+        } else if (voiceModels.isReady(id)) {
+            actions.addView(key("校验", 1f, KEY_WHITE,
+                    () -> voiceModels.verify(id)));
+            actions.addView(key("删除", 1f, KEY_WHITE,
+                    () -> voiceModels.delete(id)));
+        } else {
+            actions.addView(key("下载", 1f, KEY_ACCENT,
+                    () -> voiceModels.download(id)));
         }
+        section.addView(actions);
         return section;
     }
 
@@ -2015,12 +2145,7 @@ public class YangImeService extends InputMethodService {
         statusText = layoutName();
         if (inner != null) {
             inner.setLayoutParams(innerParams());
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(baseColor());
-            if (layoutMode == LAYOUT_FLOAT) {
-                bg.setCornerRadius(Ui.dp(this, 24));
-            }
-            inner.setBackground(bg);
+            inner.setBackground(baseBg());
         }
         updateCandidates();
     }
@@ -2051,6 +2176,16 @@ public class YangImeService extends InputMethodService {
 
     private void onLetter(char c) {
         if (mode == MODE_PINYIN) {
+            // 五笔满四码自动上首选再开新码；
+            // 双拼编码过长先上首选。
+            if (kbType == KB_WUBI && composing.length() >= 4
+                    && hasBuffer()) {
+                commitFirstCandidate();
+            } else if (kbType == KB_SHUANGPIN
+                    && composing.length() >= 12
+                    && hasBuffer()) {
+                commitFirstCandidate();
+            }
             composing.append(c);
             statusText = "";
             updateCandidates();
@@ -2152,8 +2287,9 @@ public class YangImeService extends InputMethodService {
     /** Engine candidates for the current buffer (cached:
      *  updateCandidates + expanded grid ask repeatedly). */
     private List<ImeEngine.Candidate> currentCandidates() {
-        String key = t9Digits + "|" + composing + "|"
-                + t9Filter + "|" + learningVersion;
+        String key = kbType + "|" + t9Digits + "|"
+                + composing + "|" + t9Filter + "|"
+                + learningVersion;
         if (key.equals(candidateCacheKey)
                 && candidateCache != null) {
             return candidateCache;
@@ -2162,6 +2298,14 @@ public class YangImeService extends InputMethodService {
         if (t9Digits.length() > 0) {
             result = ImeEngine.t9Candidates(
                     t9Digits.toString(), t9Filter, learning());
+        } else if (composing.length() > 0
+                && kbType == KB_WUBI) {
+            result = ImeEngine.wubiCandidates(
+                    composing.toString(), learning());
+        } else if (composing.length() > 0
+                && kbType == KB_SHUANGPIN) {
+            result = ImeEngine.shuangpinCandidates(
+                    composing.toString(), learning());
         } else if (composing.length() > 0) {
             result = ImeEngine.pinyinCandidates(
                     composing.toString(), learning());
@@ -2320,8 +2464,14 @@ public class YangImeService extends InputMethodService {
                         () -> commitCandidate(candidate)));
             }
         } else if (composing.length() > 0) {
-            status = ImeEngine.segmentDisplay(
-                    composing.toString(), false, learning());
+            status = kbType == KB_WUBI
+                    ? composing.toString()
+                    : kbType == KB_SHUANGPIN
+                            ? ImeEngine.shuangpinDisplay(
+                                    composing.toString())
+                            : ImeEngine.segmentDisplay(
+                                    composing.toString(),
+                                    false, learning());
             List<ImeEngine.Candidate> candidates =
                     currentCandidates();
             for (int i = 0; i < candidates.size(); i++) {
@@ -2361,27 +2511,6 @@ public class YangImeService extends InputMethodService {
                             ImeAi.diagAssociations++;
                             learnWord(word);
                             commit(word);
-                            updateCandidates();
-                        }));
-            }
-        } else if (mode == MODE_HAND) {
-            int strokes = handView == null ? 0
-                    : handView.strokeCount();
-            status = strokes > 0 ? strokes + " 画"
-                    + (handComponent.isEmpty()
-                            ? "" : " · " + handComponent)
-                    : handComponent.isEmpty()
-                            ? "写字或选偏旁找字" : handComponent;
-            List<String> candidates = ImeDictionary
-                    .strokeCandidates(strokes, handComponent);
-            for (int i = 0; i < candidates.size(); i++) {
-                String candidate = candidates.get(i);
-                candidateRow.addView(candidateChip(candidate,
-                        i == 0, () -> {
-                            commit(candidate);
-                            if (handView != null) handView.clear();
-                            handComponent = "";
-                            rebuildBody();
                             updateCandidates();
                         }));
             }
@@ -2468,6 +2597,8 @@ public class YangImeService extends InputMethodService {
      * 无长说明文字。
      */
     private LinearLayout buildVoiceBar() {
+        // 松手后的编辑条：撤回/重说/完成。文字已直接
+        // 在输入框里，不再有上屏/原文/同音备选。
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.VERTICAL);
         bar.setBackground(keyBg(KEY_WHITE, 14));
@@ -2481,28 +2612,13 @@ public class YangImeService extends InputMethodService {
         barParams.setMargins(Ui.dp(this, 3), Ui.dp(this, 3),
                 Ui.dp(this, 3), Ui.dp(this, 3));
         bar.setLayoutParams(barParams);
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
         voiceTextView = new TextView(this);
-        voiceTextView.setTextSize(19);
+        voiceTextView.setTextSize(17);
         voiceTextView.setTextColor(inkColor());
         voiceTextView.setMaxLines(3);
         voiceTextView.setEllipsize(
                 android.text.TextUtils.TruncateAt.START);
-        top.addView(voiceTextView, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        voiceWaveView = new WaveView(this);
-        top.addView(voiceWaveView, new LinearLayout.LayoutParams(
-                Ui.dp(this, 64), Ui.dp(this, 34)));
-        bar.addView(top);
-        HorizontalScrollView altScroll =
-                new HorizontalScrollView(this);
-        altScroll.setHorizontalScrollBarEnabled(false);
-        voiceAltRow = new LinearLayout(this);
-        voiceAltRow.setOrientation(LinearLayout.HORIZONTAL);
-        altScroll.addView(voiceAltRow);
-        bar.addView(altScroll);
+        bar.addView(voiceTextView);
         voiceActionRow = new LinearLayout(this);
         voiceActionRow.setOrientation(LinearLayout.HORIZONTAL);
         voiceActionRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -2510,22 +2626,62 @@ public class YangImeService extends InputMethodService {
         return bar;
     }
 
+    /** 长按语音全键盘动画：整面渐变 + 波形 + 实时字。 */
+    private LinearLayout buildVoiceOverlay() {
+        LinearLayout overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.VERTICAL);
+        overlay.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                dark() ? new int[]{0xFF1D3A4A, 0xFF17453A,
+                        0xFF4A3F1D}
+                        : new int[]{0xFFBFE3FF, 0xFFB9F0D8,
+                                0xFFFFE9B8});
+        overlay.setBackground(bg);
+        // 点按覆盖层停止识别进编辑（长按空格的手势
+        // 目标仍是空格键，不受影响）。
+        overlay.setClickable(true);
+        overlay.setFocusable(false);
+        overlay.setOnClickListener(v -> stopVoice(false));
+        voiceOverlayWave = new WaveView(this);
+        overlay.addView(voiceOverlayWave,
+                new LinearLayout.LayoutParams(
+                        Ui.dp(this, 180), Ui.dp(this, 56)));
+        voiceOverlayText = new TextView(this);
+        voiceOverlayText.setTextSize(23);
+        voiceOverlayText.setTextColor(dark() ? 0xFFF2F4F7
+                : 0xFF1F2328);
+        voiceOverlayText.setGravity(Gravity.CENTER);
+        voiceOverlayText.setMaxLines(4);
+        voiceOverlayText.setPadding(Ui.dp(this, 24),
+                Ui.dp(this, 14), Ui.dp(this, 24), 0);
+        overlay.addView(voiceOverlayText);
+        TextView hint = new TextView(this);
+        hint.setText("上滑撤回 · 松手/点按编辑");
+        hint.setTextSize(13);
+        hint.setTextColor(mutedColor());
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(0, Ui.dp(this, 16), 0, 0);
+        overlay.addView(hint);
+        return overlay;
+    }
+
     private TextView voiceChip(String label, boolean accent,
                                Runnable action) {
         TextView chip = new TextView(this);
         chip.setText(label);
-        chip.setTextSize(14);
+        chip.setTextSize(15);
         chip.setTextColor(accent ? 0xFF0B6B4A : inkColor());
         chip.setGravity(Gravity.CENTER);
-        chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 7),
-                Ui.dp(this, 12), Ui.dp(this, 7));
+        chip.setPadding(Ui.dp(this, 18), Ui.dp(this, 8),
+                Ui.dp(this, 18), Ui.dp(this, 8));
         int style = accent ? KEY_ACCENT : KEY_GREY;
         chip.setBackground(keyBg(style, 999));
         LinearLayout.LayoutParams params =
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
-        params.setMargins(Ui.dp(this, 3), Ui.dp(this, 4),
+        params.setMargins(Ui.dp(this, 3), Ui.dp(this, 6),
                 Ui.dp(this, 3), Ui.dp(this, 2));
         chip.setLayoutParams(params);
         chip.setClickable(true);
@@ -2535,150 +2691,81 @@ public class YangImeService extends InputMethodService {
         return chip;
     }
 
-    private String voiceShownText() {
-        return voiceShowRaw ? voiceRaw : voiceDraft;
-    }
-
     private void refreshVoiceBar() {
         if (voiceTextView == null) return;
-        String shown = voiceShownText();
-        voiceTextView.setText(shown.isEmpty()
-                ? (listening ? "请说话…" : "") : shown);
-        if (voiceWaveView != null) {
-            voiceWaveView.setVisibility(listening
-                    ? View.VISIBLE : View.GONE);
-        }
-        voiceAltRow.removeAllViews();
-        if (!voiceShowRaw && !voiceDraft.isEmpty()) {
-            java.util.Set<String> seenChips =
-                    new java.util.HashSet<>();
-            for (Map.Entry<Integer, String> e
-                    : ImeAi.homophoneAlts(voiceDraft).entrySet()) {
-                int pos = e.getKey();
-                char from = voiceDraft.charAt(pos);
-                for (int i = 0; i < e.getValue().length(); i++) {
-                    char to = e.getValue().charAt(i);
-                    String label = from + "→" + to;
-                    if (!seenChips.add(label + "@" + pos)) {
-                        continue;
-                    }
-                    voiceAltRow.addView(voiceChip(
-                            label, false, () -> {
-                                voiceDraft = voiceDraft.substring(0, pos)
-                                        + to + voiceDraft.substring(pos + 1);
-                                voiceEdited = true;
-                                updateVoicePreview();
-                                refreshVoiceBar();
-                            }));
-                }
-            }
-        }
+        voiceTextView.setText(voiceDraft);
         voiceActionRow.removeAllViews();
-        voiceActionRow.addView(voiceChip(
-                voiceShowRaw ? "修正版" : "原文", false, () -> {
-                    voiceShowRaw = !voiceShowRaw;
-                    updateVoicePreview();
-                    refreshVoiceBar();
-                }));
-        voiceActionRow.addView(voiceChip("标点", false, () -> {
-            String text = voiceDraft.replaceAll("[。？！，]$", "");
-            String[] marks = {"。", "？", "！", "，"};
-            String current = voiceDraft.length() > text.length()
-                    ? voiceDraft.substring(text.length()) : "";
-            int next = 0;
-            for (int i = 0; i < marks.length; i++) {
-                if (marks[i].equals(current)) next = (i + 1) % marks.length;
-            }
-            voiceDraft = text + marks[next];
-            voiceShowRaw = false;
-            voiceEdited = true;
-            updateVoicePreview();
-            refreshVoiceBar();
-        }));
+        voiceActionRow.addView(voiceChip("撤回", false,
+                this::withdrawVoice));
         voiceActionRow.addView(voiceChip("重说", false, () -> {
-            clearVoicePreview();
+            deleteVoiceInserted();
             voiceRaw = "";
             voiceDraft = "";
-            voiceShowRaw = false;
-            voiceEdited = false;
-            if (listening) {
-                destroyRecognizer();
-                listening = false;
-            }
+            voiceInserted = "";
             startVoice();
         }));
         View spacer = new View(this);
         voiceActionRow.addView(spacer,
                 new LinearLayout.LayoutParams(0, 1, 1f));
-        if (listening) {
-            voiceActionRow.addView(voiceChip("停止", false,
-                    () -> stopVoice(false)));
-        } else {
-            voiceActionRow.addView(voiceChip("关闭", false, () -> {
-                clearVoicePreview();
-                voiceRaw = "";
-                voiceDraft = "";
-                voiceEdited = false;
-                updateCandidates();
-            }));
-        }
-        voiceActionRow.addView(voiceChip("上屏", true,
-                this::commitVoiceDraft));
+        voiceActionRow.addView(voiceChip("完成", true,
+                this::finishVoiceEdit));
     }
 
-    private void updateVoicePreview() {
+    /** partial/结果直接进输入框：先删已插入，再插新文。 */
+    private void replaceVoiceInserted(String text) {
         InputConnection ic = getCurrentInputConnection();
-        if (ic == null || hasBuffer()) return;
-        try {
-            if (ic.setComposingText(voiceShownText(), 1)) {
-                voicePreview = true;
-            }
-        } catch (Throwable ignored) {
+        if (ic == null || text == null) return;
+        ic.beginBatchEdit();
+        if (!voiceInserted.isEmpty()) {
+            ic.deleteSurroundingText(
+                    voiceInserted.length(), 0);
         }
+        boolean ok = text.isEmpty()
+                || ic.commitText(text, 1);
+        ic.endBatchEdit();
+        voiceInserted = ok ? text : "";
+        if (!ok) statusText = "当前输入框拒绝上屏";
     }
 
-    private void commitVoiceDraft() {
-        String text = voiceShownText();
-        if (text == null || text.isEmpty()) {
-            statusText = "没有可上屏的语音文字";
-            updateCandidates();
-            return;
-        }
-        if (listening) {
-            voiceCommitOnResult = true;
-            stopVoice(true);
-            return;
-        }
-        boolean wasPreview = voicePreview;
-        if (hasBuffer()) clearBuffers();
+    private void deleteVoiceInserted() {
+        if (voiceInserted.isEmpty()) return;
         InputConnection ic = getCurrentInputConnection();
-        boolean done = false;
-        if (wasPreview && ic != null) {
-            ic.beginBatchEdit();
-            done = ic.commitText(text, 1);
-            ic.endBatchEdit();
-            if (done) noteCommitted(text);
+        if (ic != null) {
+            ic.deleteSurroundingText(
+                    voiceInserted.length(), 0);
         }
-        if (!done) {
-            // 7.1 上屏失败不丢草稿：先试普通上屏，
-            // 成功才清草稿，失败保留实时条可重试。
-            voicePreview = false;
-            clearVoicePreview();
-            done = commit(text);
-        }
-        if (!done) {
-            statusText = "上屏失败，草稿已保留，可重试";
-            updateVoicePreview();
-            refreshVoiceBar();
-            updateCandidates();
-            return;
-        }
-        voicePreview = false;
+        voiceInserted = "";
+    }
+
+    /** 上滑撤回：停识别，删掉已插入的文字。 */
+    private void cancelVoiceWithdraw() {
+        voiceCancelled = true;
+        destroyRecognizer();
+        listening = false;
+        spaceVoiceActive = false;
+        deleteVoiceInserted();
         voiceRaw = "";
         voiceDraft = "";
-        voiceShowRaw = false;
-        voiceEdited = false;
-        learnWord(text.length() <= 8 ? text : "");
+        statusText = "已撤回";
+        rebuildToolbar();
+        updateCandidates();
+    }
+
+    private void withdrawVoice() {
+        deleteVoiceInserted();
+        voiceRaw = "";
+        voiceDraft = "";
+        statusText = "已撤回";
+        updateCandidates();
+    }
+
+    /** 完成：文字已在输入框，只收起编辑条，不重复上屏。 */
+    private void finishVoiceEdit() {
+        noteCommitted(voiceDraft);
+        learnWord(voiceDraft.length() <= 8 ? voiceDraft : "");
+        voiceRaw = "";
+        voiceDraft = "";
+        voiceInserted = "";
         statusText = "";
         rebuildToolbar();
         updateCandidates();
@@ -2740,16 +2827,8 @@ public class YangImeService extends InputMethodService {
     /** Remove a partial-result composing preview without
      *  committing it (error / cancel path). */
     private void clearVoicePreview() {
-        if (!voicePreview) return;
+        // 7.2 语音文字直接插入输入框，无 composing 预览。
         voicePreview = false;
-        InputConnection ic = getCurrentInputConnection();
-        if (ic != null) {
-            try {
-                ic.setComposingText("", 1);
-                ic.finishComposingText();
-            } catch (Throwable ignored) {
-            }
-        }
     }
 
     /**
@@ -2770,10 +2849,13 @@ public class YangImeService extends InputMethodService {
         voiceRetryUsed = false;
         voiceForceRegular = false;
         voiceCommitOnResult = false;
-        voiceShowRaw = false;
-        // 7.1 不预先清草稿：启动/识别失败时旧草稿保留，
-        // 新 partial/结果到达才覆盖（重说按钮显式清）。
-        voiceEdited = false;
+        voiceCancelled = false;
+        // 新一轮语音：旧编辑稿文字已在输入框，保留；
+        // 组字中的拼音先上首选，避免和语音文字混排。
+        if (hasBuffer()) commitFirstCandidate();
+        voiceRaw = "";
+        voiceDraft = "";
+        voiceInserted = "";
         startVoiceInternal();
     }
 
@@ -2833,8 +2915,8 @@ public class YangImeService extends InputMethodService {
             @Override
             public void onRmsChanged(float rmsdB) {
                 if (waveView != null) waveView.setLevel(rmsdB);
-                if (voiceWaveView != null) {
-                    voiceWaveView.setLevel(rmsdB);
+                if (voiceOverlayWave != null) {
+                    voiceOverlayWave.setLevel(rmsdB);
                 }
             }
 
@@ -2850,6 +2932,7 @@ public class YangImeService extends InputMethodService {
 
             @Override
             public void onError(int error) {
+                if (voiceCancelled) return;
                 listening = false;
                 spaceVoiceActive = false;
                 if (voiceDraft.isEmpty()) {
@@ -2893,55 +2976,48 @@ public class YangImeService extends InputMethodService {
 
             @Override
             public void onResults(Bundle results) {
-                boolean commitNow = voiceCommitOnResult
-                        || spaceVoiceActive;
+                if (voiceCancelled) return;
                 listening = false;
                 spaceVoiceActive = false;
                 voiceCommitOnResult = false;
                 ArrayList<String> texts = results == null ? null
                         : results.getStringArrayList(
-                                SpeechRecognizer.RESULTS_RECOGNITION);
+                                SpeechRecognizer
+                                        .RESULTS_RECOGNITION);
                 statusText = "";
                 if (texts != null && !texts.isEmpty()
                         && !texts.get(0).trim().isEmpty()) {
                     voiceRaw = texts.get(0).trim();
+                    // 纠错只留默认修正版，直接替换已插入。
                     voiceDraft = ImeAi.voiceCorrect(voiceRaw);
-                    voiceShowRaw = false;
-                    updateVoicePreview();
-                    destroyRecognizer();
-                    if (commitNow) {
-                        // 松手上屏修正版
-                        commitVoiceDraft();
-                        return;
-                    }
-                    // 工具栏语音：停在实时条，可一键修改再上屏
+                    replaceVoiceInserted(voiceDraft);
                 } else if (voiceDraft.isEmpty()) {
-                    clearVoicePreview();
                     voiceRaw = "";
                     statusText = "没听清，再试一次";
-                    destroyRecognizer();
-                } else {
-                    destroyRecognizer();
                 }
+                destroyRecognizer();
                 rebuildToolbar();
                 updateCandidates();
             }
 
             @Override
-            public void onPartialResults(Bundle partialResults) {
-                ArrayList<String> texts = partialResults == null
-                        ? null : partialResults.getStringArrayList(
-                                SpeechRecognizer.RESULTS_RECOGNITION);
+            public void onPartialResults(
+                    Bundle partialResults) {
+                if (voiceCancelled) return;
+                ArrayList<String> texts =
+                        partialResults == null ? null
+                                : partialResults
+                                        .getStringArrayList(
+                                                SpeechRecognizer
+                                                        .RESULTS_RECOGNITION);
                 if (texts != null && !texts.isEmpty()
                         && !texts.get(0).trim().isEmpty()) {
                     ImeAi.diagVoicePartials++;
                     voiceRaw = texts.get(0).trim();
-                    if (!voiceEdited) {
-                        voiceDraft = ImeAi.voiceCorrect(voiceRaw);
-                    }
+                    voiceDraft = ImeAi.voiceCorrect(voiceRaw);
                     statusText = "";
-                    updateVoicePreview();
-                    refreshVoiceBar();
+                    // 实时文字直接进输入框（先删后插）。
+                    replaceVoiceInserted(voiceDraft);
                     updateCandidates();
                 }
             }
@@ -3054,7 +3130,9 @@ public class YangImeService extends InputMethodService {
         handler.removeCallbacks(voiceWatchdog);
         handler.removeCallbacks(voiceStopTimeout);
         if (waveView != null) waveView.reset();
-        if (voiceWaveView != null) voiceWaveView.reset();
+        if (voiceOverlayWave != null) {
+            voiceOverlayWave.reset();
+        }
         if (recognizer != null) {
             try {
                 recognizer.cancel();
@@ -3087,6 +3165,7 @@ public class YangImeService extends InputMethodService {
     }
 
     private void rememberClipboard() {
+        if (!prefs.getBoolean("clip_record", true)) return;
         String current = currentClipboard();
         if (current.isEmpty() || current.length() > 500) return;
         List<String> history = clipHistory();
@@ -3201,75 +3280,4 @@ public class YangImeService extends InputMethodService {
         }
     }
 
-    // ------------------------------------------------------------ handwriting canvas
-
-    /** Draw strokes; stroke count feeds 笔画找字. */
-    private class HandView extends View {
-        private final List<Path> paths = new ArrayList<>();
-        private Path current;
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        Runnable onStroke;
-
-        HandView(Context context) {
-            super(context);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeCap(Paint.Cap.ROUND);
-            paint.setStrokeJoin(Paint.Join.ROUND);
-            paint.setStrokeWidth(Ui.dp(context, 4));
-            paint.setColor(inkColor());
-            setBackground(keyBg(KEY_WHITE, 10));
-        }
-
-        int strokeCount() {
-            return paths.size();
-        }
-
-        void clear() {
-            paths.clear();
-            current = null;
-            invalidate();
-        }
-
-        @Override
-        protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-            Paint guide = new Paint();
-            guide.setColor(Ui.withAlpha(mutedColor(), 0x55));
-            guide.setStrokeWidth(1f);
-            canvas.drawLine(getWidth() / 2f, 0,
-                    getWidth() / 2f, getHeight(), guide);
-            canvas.drawLine(0, getHeight() / 2f,
-                    getWidth(), getHeight() / 2f, guide);
-            for (Path path : paths) canvas.drawPath(path, paint);
-            if (current != null) canvas.drawPath(current, paint);
-        }
-
-        @Override
-        public boolean onTouchEvent(MotionEvent event) {
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    current = new Path();
-                    current.moveTo(event.getX(), event.getY());
-                    invalidate();
-                    return true;
-                case MotionEvent.ACTION_MOVE:
-                    if (current != null) {
-                        current.lineTo(event.getX(), event.getY());
-                        invalidate();
-                    }
-                    return true;
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    if (current != null) {
-                        paths.add(current);
-                        current = null;
-                        invalidate();
-                        if (onStroke != null) onStroke.run();
-                    }
-                    return true;
-                default:
-                    return super.onTouchEvent(event);
-            }
-        }
-    }
 }

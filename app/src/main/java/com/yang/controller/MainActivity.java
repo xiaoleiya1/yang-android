@@ -13,6 +13,7 @@ import android.view.Window;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.EditText;
 import android.widget.TextView;
 import android.content.ComponentName;
 import android.content.Context;
@@ -85,6 +86,7 @@ public class MainActivity extends Activity {
      *  selected (read every 4th collect, like notifications). */
     private boolean imeEnabled;
     private boolean imeSelected;
+    private String imeTryText = "";
 
     // Latest state snapshot, refreshed before every (re)build.
     private boolean paired;
@@ -648,21 +650,59 @@ public class MainActivity extends Activity {
         LinearLayout card = card();
         card.addView(cardTitle("YANG 输入法",
                 imeSelected ? "使用中" : imeEnabled ? "已启用" : "未启用"));
-        // 离线语音模型状态（只读一行；下载/切换/删除在
-        // 输入法内「设置」页，未下载时语音走系统识别）。
+        // 7.2 精简：只推一个推荐语音模型，不写启动步骤/
+        // 授权说明（权限用到时系统弹窗）。保留试打框。
         try {
             if (voiceModels == null) {
                 voiceModels = new VoiceModelManager(this);
             }
-            VoiceModelManager models = voiceModels;
             TextView voiceLine = Ui.sub(this,
-                    "离线语音：" + models.engineDescription()
-                            + "（输入法设置里下载 SenseVoice/Zipformer）");
+                    "语音模型：Zipformer 极速（推荐）· "
+                            + voiceModels.stateText(
+                                    VoiceModelManager
+                                            .ID_ZIPFORMER));
             voiceLine.setTextSize(12);
             voiceLine.setPadding(0, Ui.dp(this, 6), 0, 0);
             card.addView(voiceLine);
         } catch (Throwable ignored) {
         }
+        EditText tryField = new EditText(this);
+        tryField.setHint("试打一下");
+        tryField.setText(imeTryText);
+        tryField.setSelection(imeTryText.length());
+        tryField.setTextSize(15);
+        tryField.setTextColor(Ui.ink(this));
+        tryField.setHintTextColor(Ui.muted(this));
+        tryField.setSingleLine(true);
+        tryField.setPadding(Ui.dp(this, 14), Ui.dp(this, 10),
+                Ui.dp(this, 14), Ui.dp(this, 10));
+        GradientDrawable tryBg = new GradientDrawable();
+        tryBg.setCornerRadius(Ui.dp(this, 14));
+        tryBg.setColor(Ui.withAlpha(Ui.ink(this), 0x0D));
+        tryField.setBackground(tryBg);
+        tryField.addTextChangedListener(
+                new android.text.TextWatcher() {
+                    @Override
+                    public void beforeTextChanged(
+                            CharSequence s, int a, int b,
+                            int c) {
+                    }
+
+                    @Override
+                    public void onTextChanged(CharSequence s,
+                                              int a, int b,
+                                              int c) {
+                        imeTryText = s.toString();
+                    }
+
+                    @Override
+                    public void afterTextChanged(
+                            android.text.Editable s) {
+                    }
+                });
+        LinearLayout.LayoutParams tryParams = wrap();
+        tryParams.topMargin = Ui.dp(this, 10);
+        card.addView(tryField, tryParams);
         LinearLayout buttons = buttonRow();
         if (!imeEnabled) {
             TextView enable = button("启用输入法", true);

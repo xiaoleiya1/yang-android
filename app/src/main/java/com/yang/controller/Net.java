@@ -68,7 +68,7 @@ public final class Net {
                 new URL(absolute(urlOrPath)).openConnection();
         conn.setConnectTimeout(connectMs);
         conn.setReadTimeout(readMs);
-        conn.setRequestProperty("User-Agent", "YANG/7.1");
+        conn.setRequestProperty("User-Agent", "YANG/7.2");
         conn.setUseCaches(false);
         return conn;
     }

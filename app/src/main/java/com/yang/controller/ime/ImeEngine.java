@@ -871,4 +871,239 @@ final class ImeEngine {
         }
         return out;
     }
+
+    // ------------------------------------------------------------ wubi / shuangpin (7.2)
+
+    /** 五笔常用字词码表（86版：一级简码+高频字词）。
+     *  格式 code=字词，空格分隔；候选按精确码优先、
+     *  码长、表内顺序排。词表外编码回退显示编码本身，
+     *  永远不卡死。 */
+    private static final String WUBI_TABLE =
+            "g=一 f=地 d=在 s=要 a=工 h=上 j=是 k=中 l=国 m=同 "
+            + "t=和 r=的 e=有 w=人 q=我 y=主 u=产 i=不 o=为 p=这 n=民 b=了 v=发 c=以 x=经 "
+            + "wq=你 wu=们 yp=这 wh=个 hh=上 kh=中 lg=国 wb=他 vbn=她 "
+            + "gc=到 jf=时 dd=大 fb=地 yl=为 bb=子 yu=说 tg=生 rh=年 "
+            + "ud=着 yi=就 tk=和 sv=要 bm=出 bn=也 tj=得 rg=后 th=自 "
+            + "ny=以 wf=会 pe=家 sk=可 gh=下 dm=而 fp=过 gd=天 fc=去 "
+            + "ce=能 cf=对 ih=小 qq=多 qd=然 gf=于 ip=学 tc=么 pp=之 "
+            + "ft=都 vb=好 rhf=看 fh=起 iv=当 im=没 dn=成 kw=只 vk=如 "
+            + "gk=事 rc=把 gi=还 et=用 tx=第 su=样 ut=道 sh=想 wt=作 "
+            + "ga=开 ug=美 uk=总 ww=从 fq=无 ng=情 nn=己 jb=最 vv=女 "
+            + "wj=但 gm=现 ue=前 hx=些 rn=所 mg=同 jj=日 rt=手 tf=行 "
+            + "uj=意 fcq=动 yy=方 dw=期 px=它 udh=头 xc=经 ta=长 qt=儿 "
+            + "lk=回 wug=位 wv=分 ep=爱 ftx=老 ld=因 tv=很 xw=给 qk=名 "
+            + "if=法 ujt=间 ad=斯 td=知 an=世 wfh=什 gma=两 uq=次 wgk=使 "
+            + "tm=身 ftj=者 pu=被 ym=高 pl=军 fj=进 yt=话 iph=常 gn=与 "
+            + "ghd=正 tkf=各 ts=条 gu=平 ov=数 yh=让 rb=报 gj=更 by=孩 "
+            + "dnv=万 je=明 gae=形 shg=相 hk=点 us=新 kr=听 fci=却 whn=候 "
+            + "ytf=许 yw=认 fhv=真 tfq=先 kn=呢 rr=白 kc=吧 "
+            + "khlg=中国 trwu=我们 wqvb=你好 ytyt=谢谢 rtsm=手机 jney=电脑 "
+            + "apiq=荣耀 wwst=价格 wdgj=优惠 itfc=活动 wygd=今天 jegd=明天 "
+            + "jtgd=昨天 jfuj=时间 aawt=工作 ipnu=学习 tgit=生活 eedc=朋友 "
+            + "pew=家人 wcng=公司 ptyn=客户 ukkk=产品 rfjg=质量 tetl=服务 "
+            + "ukjg=问题 skny=可以 imde=没有 tdut=知道 fkcq=喜欢 fssv=需要 "
+            + "yiyy=应该 nnxc=已经 gmdh=现在 whjf=时候 ldyl=因为 rnny=所以 "
+            + "wjjg=但是 vkjs=如果 degi=还有 ypwh=这个 vwwh=那个 wftc=什么 "
+            + "thtc=怎么 ywtc=为什么 qiqg=多少钱 wgpe=便宜 khtg=贵重 qkxj=免费 "
+            + "fcwf=支付 tmwy=微信 jnyt=电话 kgdc=号码 fbfh=地址 qkpb=名字 "
+            + "tvvb=很好 givb=不好 gmmq=再见 jhh=早上 jqh=晚上 khtf=中午 "
+            + "ghtf=下午 hhtf=上午 "
+            + "wyjj=今日 jejj=明日 "
+            + "ipb=学 nu=习 sm=机 jn=电 ey=脑 ap=荣 iq=耀 wwj=价 st=格 "
+            + "wdn=优 gjh=惠 fcl=动 wyn=今 jt=昨 "
+            + "aa=工 wt=作 tg=生 itd=活 ee=朋 dc=友 wc=公 ng=司 pt=客 "
+            + "yn=户 kk=品 rf=质 jg=量 te=服 tl=务 uk=问 jg=题";
+    private static List<String[]> wubiEntries;
+
+    static List<Candidate> wubiCandidates(String input,
+                                          Learning learning) {
+        List<Candidate> out = new ArrayList<>();
+        if (input == null || input.isEmpty()) return out;
+        if (wubiEntries == null) {
+            wubiEntries = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            for (String token : WUBI_TABLE.split(" ")) {
+                int eq = token.indexOf('=');
+                if (eq <= 0) continue;
+                String code = token.substring(0, eq);
+                String text = token.substring(eq + 1);
+                if (seen.add(code + "|" + text)) {
+                    wubiEntries.add(new String[]{code, text});
+                }
+            }
+        }
+        List<String[]> hits = new ArrayList<>();
+        for (String[] e : wubiEntries) {
+            if (e[0].startsWith(input)) hits.add(e);
+        }
+        hits.sort((a, b) -> {
+            boolean ae = a[0].equals(input);
+            boolean be = b[0].equals(input);
+            if (ae != be) return ae ? -1 : 1;
+            if (a[0].length() != b[0].length()) {
+                return a[0].length() - b[0].length();
+            }
+            int la = learning == null ? 0
+                    : learning.count(a[1]);
+            int lb = learning == null ? 0
+                    : learning.count(b[1]);
+            return Integer.compare(lb, la);
+        });
+        Set<String> seenText = new HashSet<>();
+        for (String[] e : hits) {
+            if (seenText.add(e[1])) {
+                out.add(new Candidate(e[1], input.length(),
+                        10 - e[0].length()));
+            }
+            if (out.size() >= 24) break;
+        }
+        if (out.isEmpty()) {
+            out.add(new Candidate(input, input.length(), 0));
+        }
+        return out;
+    }
+
+    /** 小鹤双拼：声母 v=zh i=ch u=sh，其余同键；
+     *  韵母键位见表。两键一音节，解码成全拼后走
+     *  现有拼音引擎（含整句/纠错），选词吃掉全部编码。 */
+    private static final Map<Character, String[]> SP_FINALS =
+            new HashMap<>();
+    static {
+        SP_FINALS.put('q', new String[]{"iu"});
+        SP_FINALS.put('w', new String[]{"ei"});
+        SP_FINALS.put('e', new String[]{"e"});
+        SP_FINALS.put('r', new String[]{"uan"});
+        SP_FINALS.put('t', new String[]{"ue"});
+        SP_FINALS.put('y', new String[]{"un"});
+        SP_FINALS.put('u', new String[]{"u"});
+        SP_FINALS.put('i', new String[]{"i"});
+        SP_FINALS.put('o', new String[]{"uo", "o"});
+        SP_FINALS.put('p', new String[]{"ie"});
+        SP_FINALS.put('a', new String[]{"a"});
+        SP_FINALS.put('s', new String[]{"ong", "iong"});
+        SP_FINALS.put('d', new String[]{"ai"});
+        SP_FINALS.put('f', new String[]{"en"});
+        SP_FINALS.put('g', new String[]{"eng"});
+        SP_FINALS.put('h', new String[]{"ang"});
+        SP_FINALS.put('j', new String[]{"an"});
+        SP_FINALS.put('k', new String[]{"ing", "uai"});
+        SP_FINALS.put('l', new String[]{"iang", "uang"});
+        SP_FINALS.put('z', new String[]{"ou"});
+        SP_FINALS.put('x', new String[]{"ia", "ua"});
+        SP_FINALS.put('c', new String[]{"ao"});
+        SP_FINALS.put('v', new String[]{"ui"});
+        SP_FINALS.put('b', new String[]{"in"});
+        SP_FINALS.put('n', new String[]{"iao"});
+        SP_FINALS.put('m', new String[]{"ian"});
+    }
+
+    private static String spInitial(char c) {
+        switch (c) {
+            case 'v': return "zh";
+            case 'i': return "ch";
+            case 'u': return "sh";
+            default: return String.valueOf(c);
+        }
+    }
+
+    /** 解码双拼编码为全拼串（多义韵母取首选，用于显示）。 */
+    static String shuangpinDisplay(String input) {
+        if (input == null) return "";
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i + 1 < input.length(); i += 2) {
+            List<String> syllables = spSyllables(
+                    input.charAt(i), input.charAt(i + 1));
+            if (out.length() > 0) out.append('\'');
+            out.append(syllables.isEmpty()
+                    ? input.substring(i, i + 2)
+                    : syllables.get(0));
+        }
+        if (input.length() % 2 == 1) {
+            if (out.length() > 0) out.append('\'');
+            out.append(input.charAt(input.length() - 1));
+        }
+        return out.toString();
+    }
+
+    private static List<String> spSyllables(char a, char b) {
+        List<String> out = new ArrayList<>();
+        String pair = "" + a + b;
+        // 零声母：ai/ei/ao/ou/an/en/ang/eng/er 直打，
+        // a/o/e 双打。
+        if ("ai ei ao ou an en er".contains(pair)
+                || pair.equals("aa") || pair.equals("oo")
+                || pair.equals("ee")) {
+            out.add(pair.equals("aa") ? "a"
+                    : pair.equals("oo") ? "o"
+                    : pair.equals("ee") ? "e" : pair);
+            return out;
+        }
+        String[] finals = SP_FINALS.get(b);
+        if (finals == null) return out;
+        String initial = spInitial(a);
+        for (String fin : finals) {
+            String syllable = initial + fin;
+            // j/q/x/y + u 系韵母写 u（ju/qu/xu/yu、jue 等）
+            syllable = syllable.replace("jv", "ju")
+                    .replace("qv", "qu").replace("xv", "xu")
+                    .replace("yv", "yu");
+            // 只留合法音节：sh+iang 这类组合不存在，
+            // 留着会让引擎切成 shi+ang 污染候选。
+            if ((" " + ImeDictionary.SYLLABLES + " ")
+                    .contains(" " + syllable + " ")) {
+                out.add(syllable);
+            }
+        }
+        return out;
+    }
+
+    static List<Candidate> shuangpinCandidates(
+            String input, Learning learning) {
+        List<Candidate> out = new ArrayList<>();
+        if (input == null || input.length() < 2) return out;
+        int pairs = input.length() / 2;
+        List<List<String>> perPair = new ArrayList<>();
+        for (int i = 0; i < pairs; i++) {
+            List<String> syllables = spSyllables(
+                    input.charAt(i * 2),
+                    input.charAt(i * 2 + 1));
+            if (syllables.isEmpty()) return out;
+            perPair.add(syllables);
+        }
+        // 多义韵母组合（每对至多 2 义，组合上限 16）
+        List<String> combos = new ArrayList<>();
+        combos.add("");
+        for (List<String> syllables : perPair) {
+            List<String> next = new ArrayList<>();
+            for (String base : combos) {
+                for (String syllable : syllables) {
+                    next.add(base + syllable);
+                }
+            }
+            combos = next;
+            if (combos.size() > 16) {
+                combos = combos.subList(0, 16);
+            }
+        }
+        // 多义韵母各组合候选按分数合并排序，
+        // 不能让首个组合（如 l=iang）压过正确组合
+        // （l=uang 的双拼）。
+        List<Candidate> merged = new ArrayList<>();
+        for (String pinyin : combos) {
+            for (Candidate c : pinyinCandidates(pinyin,
+                    learning)) {
+                merged.add(new Candidate(c.text,
+                        input.length(), c.score,
+                        c.corrected));
+            }
+        }
+        merged.sort((a, b) -> Double.compare(
+                b.score, a.score));
+        Set<String> seen = new HashSet<>();
+        for (Candidate c : merged) {
+            if (seen.add(c.text)) out.add(c);
+            if (out.size() >= 24) break;
+        }
+        return out;
+    }
 }
