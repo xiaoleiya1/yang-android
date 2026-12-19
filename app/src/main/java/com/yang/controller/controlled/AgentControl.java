@@ -1217,25 +1217,6 @@ final class AgentControl {
      *  Android may restrict background clipboard access when
      *  YANG is not the current input method / foreground —
      *  callers surface that instead of pretending. */
-    private static boolean setClipboard(Context context,
-                                        String text) {
-        final boolean[] ok = {false};
-        runOnMain(() -> {
-            try {
-                android.content.ClipboardManager cm =
-                        (android.content.ClipboardManager)
-                                context.getSystemService(
-                                        Context.CLIPBOARD_SERVICE);
-                if (cm == null) return;
-                cm.setPrimaryClip(android.content.ClipData
-                        .newPlainText("YANG", text));
-                ok[0] = true;
-            } catch (Throwable ignored) {
-            }
-        });
-        return ok[0];
-    }
-
     private static String getClipboard(Context context) {
         final String[] out = {""};
         runOnMain(() -> {
