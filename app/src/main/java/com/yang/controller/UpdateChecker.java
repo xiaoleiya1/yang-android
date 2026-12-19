@@ -108,27 +108,18 @@ public final class UpdateChecker {
         return cached;
     }
 
-    // One channel fetch for launch + periodic checks (7.0),
-    // cached 30 min in memory: re-opening the app does not
-    // re-hit the channel every time.
-    private static volatile JSONObject cachedChannel;
-    private static volatile long cachedChannelAt;
-
+    // No channel cache: the old 30-min in-memory copy made
+    // a just-published build invisible ("already latest")
+    // when the user tapped check right after a release.
+    // The channel is one tiny JSON, checked at launch, on
+    // tap and every 6h — always fetch it fresh.
     private static JSONObject fetchChannel() {
-        JSONObject cached = cachedChannel;
-        if (cached != null && System.currentTimeMillis()
-                - cachedChannelAt < 30 * 60 * 1000L) {
-            return cached;
-        }
         try {
             Net.Resp resp = Net.get(
                     "/api/update/android-controller",
                     null, 8000, 8000);
             if (!resp.ok()) return null;
-            JSONObject json = resp.json();
-            cachedChannel = json;
-            cachedChannelAt = System.currentTimeMillis();
-            return json;
+            return resp.json();
         } catch (Exception ignored) {
             return null;
         }
@@ -314,7 +305,7 @@ public final class UpdateChecker {
                 latestUrl = newer ? url : "";
                 if (!newer) {
                     autoUpdateFailed = false;
-                    statusText = "已是最新";
+                    statusText = "已是最新 " + versionName(activity);
                     notifyDotListeners();
                     return;
                 }

@@ -167,6 +167,7 @@ final class ImeEngine {
     private static final class WordEntry {
         final String key;
         final String text;
+        final int freq;
         final int rank;
         final int order;
 
@@ -175,6 +176,8 @@ final class ImeEngine {
             this.text = text;
             this.rank = rank;
             this.order = order;
+            this.freq = ImeDictionary.FREQ.getOrDefault(
+                    key + "|" + text, 50);
         }
     }
 
@@ -280,9 +283,16 @@ final class ImeEngine {
             order++;
         }
         Comparator<String> byLenPriorOrder = (a, b) -> {
-            if (a.length() != b.length()) {
-                return a.length() - b.length();
-            }
+            // 7.6 前缀联想分 = 词频 - 长度*8
+            // （rongy->荣耀压容易，niha->你好）。
+            int sa = ImeDictionary.KEY_FREQ.getOrDefault(a, 0)
+                    - a.length() * 8;
+            int sb = ImeDictionary.KEY_FREQ.getOrDefault(b, 0)
+                    - b.length() * 8;
+            if (sa != sb) return sb - sa;
+            int fa = ImeDictionary.KEY_FREQ.getOrDefault(a, 0);
+            int fb = ImeDictionary.KEY_FREQ.getOrDefault(b, 0);
+            if (fa != fb) return fb - fa;
             double pa = SYLLABLE_PRIOR.getOrDefault(a, 0.0);
             double pb = SYLLABLE_PRIOR.getOrDefault(b, 0.0);
             if (pa != pb) return Double.compare(pb, pa);
@@ -295,7 +305,10 @@ final class ImeEngine {
         for (List<String> keys : SIG_PREFIX_KEYS.values()) {
             keys.sort(byLenPriorOrder);
         }
+        // 7.6 简拼按词频排（nh->你好、rysj->荣耀手机
+        // 这类常用词第一），同频再看词内序/插入序。
         Comparator<WordEntry> byRankOrder = (a, b) -> {
+            if (a.freq != b.freq) return b.freq - a.freq;
             if (a.rank != b.rank) return a.rank - b.rank;
             return a.order - b.order;
         };
@@ -438,6 +451,16 @@ final class ImeEngine {
             score += SYLLABLE_PRIOR.getOrDefault(key, 0.0)
                     / (1.0 + rank);
         }
+        // 7.6 共用词频分：常用词加分、生僻词沉底，
+        // 与 iOS 同表同分（freq 30-100 -> -0.6..+1.5）。
+        Integer wf = ImeDictionary.FREQ.get(key + "|" + text);
+        if (wf != null) {
+            score += Math.max(-0.8,
+                    Math.min(2.2, (wf - 50) * 0.05));
+            // 顶级常用词（荣耀/你好/谢谢）再加一档，
+            // 未打完时也压过次常用词（rongy->荣耀）。
+            if (wf >= 95 && key.length() >= 6) score += 0.8;
+        }
         // 生僻降权：词频序靠后逐档下沉，常用词优先。
         if (rank >= 5) score -= (rank - 4) * 0.14;
         if (rank >= 8) score -= (rank - 7) * 0.18;
@@ -497,13 +520,19 @@ final class ImeEngine {
             }
             List<WordEntry> words = INITIALS.get(initials);
             if (words == null) continue;
+            // 输入本身像拼音音节/未打完音节（zh/da）时
+            // 简拼沉底，单字靠前（与 iOS 同规则）。
+            boolean pinyinLike = pos == 0
+                    && len == n
+                    && PREFIX_KEYS.containsKey(initials);
+            double iniPenalty = pinyinLike ? -6.0 : -3.4;
             int added = 0;
             Set<String> seen = new HashSet<>();
             for (WordEntry word : words) {
                 if (!seen.add(word.text)) continue;
                 edges.add(new Edge(word.text, len,
                         edgeScore(word.key, word.text, word.rank,
-                                -2.5, learning),
+                                iniPenalty, learning),
                         input.substring(pos, pos + len),
                         firstSyllable(word.key),
                         input.substring(pos, pos + len),
@@ -528,12 +557,18 @@ final class ImeEngine {
                 // 7.1 猜测词缺字越多越沉底：w 不出物业压我，
                 // niha->你好（缺1字）不受影响。
                 if (!SYLLABLES.contains(key)) {
-                    penalty -= 0.9 * Math.max(0,
+                    penalty -= 0.3 * Math.max(0,
                             key.length() - rest.length() - 1);
+                    // 单字母输入（w->我）长词联想沉底。
+                    if (rest.length() == 1) {
+                        penalty -= 3.0 * Math.max(0,
+                                key.length() - 2);
+                    }
                 }
                 addDictEdges(edges, key, rest.length(), 3,
-                        SYLLABLES.contains(key) ? penalty
-                                : penalty + 0.4,
+                        SYLLABLES.contains(key)
+                                ? penalty + (pos == 0 ? 3.2 : 0)
+                                : penalty - 0.2,
                         rest, learning);
                 if (++keys >= 8) break;
             }
@@ -598,13 +633,20 @@ final class ImeEngine {
                         .length();
                 double penalty = -1.5 + exactPenalty
                         - 0.4 * (sigLen - rest.length());
+                int missing = sigLen - rest.length();
                 if (!SYLLABLES.contains(key)) {
-                    penalty -= 0.9 * Math.max(0,
-                            sigLen - rest.length() - 1);
+                    // 只差 1 位数字的常用词靠前
+                    // （6442->你好），差得多沉底。
+                    penalty -= missing <= 1 ? 0.2
+                            : missing == 2 ? 1.2
+                            : 2.0 + 0.9 * (missing - 3);
+                    if (rest.length() == 1) {
+                        penalty -= 3.0 * Math.max(0, missing - 1);
+                    }
                 }
                 addDictEdges(edges, key, rest.length(), 3,
                         SYLLABLES.contains(key) ? penalty
-                                : penalty - 2.0,
+                                : penalty,
                         displayForKey(key), learning);
                 if (++keys >= 8) break;
             }
@@ -733,6 +775,16 @@ final class ImeEngine {
         }
         List<Path> paths = bestPaths(input, t9, learning,
                 useFilter ? filter : "");
+        // 输入是完整音节（leng/ning/xie）时整段候选
+        // （冷/宁/谢）压过拼凑整句（了那个/西饿）。
+        if (!t9 && SYLLABLES.contains(input)) {
+            paths.sort((a, b) -> {
+                boolean aw = a.firstConsumed >= input.length();
+                boolean bw = b.firstConsumed >= input.length();
+                if (aw != bw) return aw ? -1 : 1;
+                return Double.compare(b.score, a.score);
+            });
+        }
 
         Map<String, Candidate> byText = new LinkedHashMap<>();
         // 1) Whole-sentence best paths first (space picks #1).
@@ -1084,7 +1136,7 @@ final class ImeEngine {
                     }
                 }
             }
-            if (baseClean && score < baseTop + 1.0) continue;
+            if (baseClean && score < baseTop + 2.5) continue;
             if (!baseClean && score < baseTop - 4) continue;
             existing.add(top.text);
             corrected.add(new Candidate(top.text,
