@@ -7,8 +7,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Built-in simple dictionaries for the YANG IME: pinyin
- * syllables/words -> candidates, English word suggestions,
+ * Built-in dictionaries for the YANG IME: pinyin syllables
+ * and words (consumed by ImeEngine's segmentor/translator),
+ * English word suggestions,
  * stroke-count + component lookup for 手写找字， emoji and
  * default phrases. Deliberately offline and dependency-free;
  * frequency order is the order inside each entry.
@@ -19,6 +20,37 @@ final class ImeDictionary {
     }
 
     static final Map<String, String> PINYIN = new LinkedHashMap<>();
+
+    /** All single syllables (the segmentor's syllable table).
+     *  Word keys in PINYIN segment into these; a key that is
+     *  itself a syllable may still carry a word candidate
+     *  (xian -> 西安）. */
+    static final String SYLLABLES =
+            "a ai an ang ao ba bai ban bang bao bei ben bi bian biao bie bin bing " +
+            "bo bu cai can cang cao ce cen ceng cha chai chan chang chao che chen " +
+            "cheng chi chong chou chu chuai chuan chuang chui chun ci cong cou cu " +
+            "cun cuo da dai dan dang dao de dei deng di dia dian diao die ding " +
+            "dong dou du duan dui dun duo e en er fa fan fang fei fen feng fo fou " +
+            "fu ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan " +
+            "guang gui gun guo ha hai han hang hao he hei hen heng hong hou hu " +
+            "hua huai huan huang hui hun huo ji jia jian jiang jiao jie jin jing " +
+            "jiong jiu ju juan jue jun ka kai kan kang kao ke ken keng kong kou " +
+            "ku kua kuai kuan kuang kui kun kuo la lai lan lang lao le lei leng " +
+            "li lian liang liao lie lin ling liu lo long lou lu luan lue lun luo " +
+            "lv ma mai man mang mao me mei men meng mi mian miao mie min ming mo " +
+            "mou mu na nai nan nang nao ne nei nen neng ni nian niang niao nie " +
+            "nin ning niu nong nou nu nuan nue nuo nv ou pa pai pan pang pao pei " +
+            "pen peng pi pian piao pie pin ping po pou pu qi qia qian qiang qiao " +
+            "qie qin qing qiong qiu qu quan que qun ran rang rao re ren reng ri " +
+            "rong rou ru rua ruan rui run ruo sa sai san sang sao se sen seng sha " +
+            "shai shan shang shao she shei shen sheng shi shou shu shua shuai " +
+            "shuan shuang shui shun shuo si song sou su suan sui sun suo ta tai " +
+            "tan tang tao te teng ti tian tiao tie ting tong tou tu tuan tui tun " +
+            "tuo wa wai wan wang wei wen weng wo wu xi xia xian xiang xiao xie " +
+            "xin xing xiong xiu xu xuan xue xun ya yan yang yao ye yi yin ying yo " +
+            "yong you yu yuan yue yun za zai zan zang zao ze zei zen zeng zha " +
+            "zhai zhan zhang zhao zhe zhei zhen zheng zhi zhong zhou zhu zhua " +
+            "zhuai zhuan zhuang zhui zhun zhuo zi zong zou zu zuan zui zun zuo";
     static final Map<String, String> COMPONENTS = new LinkedHashMap<>();
     static final Map<Character, Integer> STROKES = new LinkedHashMap<>();
 
@@ -56,35 +88,6 @@ final class ImeDictionary {
             "晚安", "早上好", "恭喜发财",
     };
 
-    /** Candidates for a pinyin buffer: exact entry first,
-     *  then longer keys it prefixes (shortest first), deduped. */
-    static List<String> pinyinCandidates(String buffer) {
-        LinkedHashSet<String> out = new LinkedHashSet<>();
-        if (buffer == null || buffer.isEmpty()) return new ArrayList<>();
-        String exact = PINYIN.get(buffer);
-        if (exact != null) {
-            for (String c : exact.split(" ")) out.add(c);
-        }
-        List<String> prefixed = new ArrayList<>();
-        for (String key : PINYIN.keySet()) {
-            if (key.length() > buffer.length()
-                    && key.startsWith(buffer)) {
-                prefixed.add(key);
-            }
-        }
-        prefixed.sort((a, b) -> a.length() != b.length()
-                ? a.length() - b.length() : a.compareTo(b));
-        for (String key : prefixed) {
-            for (String c : PINYIN.get(key).split(" ")) {
-                out.add(c);
-                if (out.size() >= 30) break;
-            }
-            if (out.size() >= 30) break;
-        }
-        if (out.isEmpty()) out.add(buffer);
-        return new ArrayList<>(out);
-    }
-
     static List<String> englishCandidates(String word) {
         List<String> out = new ArrayList<>();
         if (word == null || word.length() < 2) return out;
@@ -114,57 +117,6 @@ final class ImeDictionary {
             else if (c >= 'w' && c <= 'z') out.append('9');
         }
         return out.toString();
-    }
-
-    /** Pinyin spellings whose T9 signature starts with digits,
-     *  exact-length spellings first (for the filter chips). */
-    static List<String> t9Spellings(String digits) {
-        List<String> exact = new ArrayList<>();
-        List<String> longer = new ArrayList<>();
-        if (digits == null || digits.isEmpty()) return exact;
-        for (String key : PINYIN.keySet()) {
-            String sig = t9Signature(key);
-            if (sig.equals(digits)) exact.add(key);
-            else if (sig.startsWith(digits)) longer.add(key);
-        }
-        longer.sort((a, b) -> a.length() != b.length()
-                ? a.length() - b.length() : a.compareTo(b));
-        LinkedHashSet<String> out = new LinkedHashSet<>(exact);
-        for (String k : longer) {
-            out.add(k);
-            if (out.size() >= 12) break;
-        }
-        return new ArrayList<>(out);
-    }
-
-    /** T9 candidates: dictionary entries whose signature starts
-     *  with the typed digits; when a spelling filter is chosen,
-     *  only that spelling (plus longer keys it prefixes). */
-    static List<String> t9Candidates(String digits, String filter) {
-        LinkedHashSet<String> out = new LinkedHashSet<>();
-        if (digits == null || digits.isEmpty()) return new ArrayList<>();
-        if (filter != null && !filter.isEmpty()) {
-            return pinyinCandidates(filter);
-        }
-        List<String> keys = new ArrayList<>();
-        for (String key : PINYIN.keySet()) {
-            if (t9Signature(key).startsWith(digits)) keys.add(key);
-        }
-        keys.sort((a, b) -> {
-            int ea = t9Signature(a).equals(digits) ? 0 : 1;
-            int eb = t9Signature(b).equals(digits) ? 0 : 1;
-            if (ea != eb) return ea - eb;
-            return a.length() != b.length()
-                    ? a.length() - b.length() : a.compareTo(b);
-        });
-        for (String key : keys) {
-            for (String c : PINYIN.get(key).split(" ")) {
-                out.add(c);
-                if (out.size() >= 30) break;
-            }
-            if (out.size() >= 30) break;
-        }
-        return new ArrayList<>(out);
     }
 
     /** 手写找字： chars matching drawn stroke count and/or a
@@ -270,8 +222,262 @@ final class ImeDictionary {
         p("gongzi", "工资"); p("jiangjin", "奖金"); p("yeji", "业绩");
         p("mubiao", "目标"); p("jihua", "计划"); p("anpai", "安排");
         p("huiyi", "会议"); p("peixun", "培训"); p("dianzhang", "店长");
-        p("dianyuan", "店员"); p("tongshi", "同事"); p("lingdao", "领导");
-        p("laoban", "老板"); p("yuan gong", "员工"); p("yuangong", "员工");
+        p("dianyuan", "店员"); p("tongshi", "同事 同时"); p("lingdao", "领导");
+        p("laoban", "老板"); p("yuangong", "员工");
+
+        // Expanded common + store vocabulary (6.3).
+        p("kaishi", "开始"); p("jieshu", "结束"); p("zhunbei", "准备");
+        p("jueding", "决定"); p("xuanze", "选择"); p("gaosu", "告诉");
+        p("huida", "回答"); p("jieshao", "介绍"); p("liaojie", "了解");
+        p("renwei", "认为"); p("faxian", "发现"); p("chuxian", "出现");
+        p("fasheng", "发生"); p("jiejue", "解决"); p("chuli", "处理");
+        p("tongzhi", "通知"); p("lianxi", "联系"); p("jiancha", "检查");
+        p("ceshi", "测试"); p("changshi", "尝试"); p("jixu", "继续");
+        p("tingzhi", "停止"); p("wancheng", "完成"); p("chenggong", "成功");
+        p("shibai", "失败"); p("jianchi", "坚持"); p("fangqi", "放弃");
+        p("xiangxin", "相信"); p("huaiyi", "怀疑"); p("danxin", "担心");
+        p("fangxin", "放心"); p("kaixin", "开心"); p("nanguo", "难过");
+        p("shengqi", "生气"); p("jingya", "惊讶"); p("jidong", "激动");
+        p("jinzhang", "紧张"); p("qingsong", "轻松"); p("shufu", "舒服");
+        p("nanshou", "难受"); p("rensheng", "人生"); p("shehui", "社会");
+        p("guojia", "国家"); p("renmin", "人民"); p("zhengfu", "政府");
+        p("jingji", "经济"); p("wenhua", "文化"); p("jiaoyu", "教育");
+        p("kexue", "科学"); p("jishu", "技术"); p("xinxi", "信息");
+        p("shuju", "数据"); p("dianzi", "电子"); p("zhineng", "智能");
+        p("yingjian", "硬件"); p("fuwu", "服务"); p("zhiliang", "质量");
+        p("biaozhun", "标准"); p("guize", "规则"); p("falv", "法律");
+        p("zhengce", "政策"); p("guanli", "管理"); p("yunying", "运营");
+        p("shichang", "市场"); p("tuiguang", "推广"); p("xuanchuan", "宣传");
+        p("guanggao", "广告"); p("pinpai", "品牌"); p("xingxiang", "形象");
+        p("shenghuo", "生活"); p("jiating", "家庭"); p("qinren", "亲人");
+        p("fumu", "父母"); p("xiongdi", "兄弟"); p("jiemei", "姐妹");
+        p("zhangfu", "丈夫"); p("qizi", "妻子"); p("nvpengyou", "女朋友");
+        p("nanpengyou", "男朋友"); p("linju", "邻居"); p("mifan", "米饭");
+        p("miantiao", "面条"); p("baozi", "包子"); p("jiaozi", "饺子");
+        p("huntun", "馄饨"); p("mantou", "馒头"); p("niurou", "牛肉");
+        p("zhurou", "猪肉"); p("jirou", "鸡肉"); p("shucai", "蔬菜");
+        p("shuiguo", "水果"); p("pingguo", "苹果"); p("xiangjiao", "香蕉");
+        p("xigua", "西瓜"); p("putao", "葡萄"); p("caomei", "草莓");
+        p("chengzi", "橙子"); p("niunai", "牛奶"); p("kafei", "咖啡");
+        p("naicha", "奶茶"); p("pijiu", "啤酒"); p("baijiu", "白酒");
+        p("hongjiu", "红酒"); p("yinliao", "饮料"); p("kuangquanshui", "矿泉水");
+        p("bingxiang", "冰箱"); p("kongtiao", "空调"); p("dianshi", "电视");
+        p("xiyiji", "洗衣机"); p("weiboliu", "微波炉"); p("dianfanbao", "电饭煲");
+        p("reshuiqi", "热水器"); p("jinghuaqi", "净化器"); p("saodiji", "扫地机");
+        p("chuanghu", "窗户"); p("fangjian", "房间"); p("keting", "客厅");
+        p("woshi", "卧室"); p("chufang", "厨房"); p("weishengjian", "卫生间");
+        p("yangtai", "阳台"); p("louti", "楼梯"); p("dianti", "电梯");
+        p("cheku", "车库"); p("tingchechang", "停车场"); p("xiaoqu", "小区");
+        p("wuye", "物业"); p("fangzu", "房租"); p("fangdai", "房贷");
+        p("chedai", "车贷"); p("baoxian", "保险"); p("shebao", "社保");
+        p("gongjijin", "公积金"); p("tuixiu", "退休"); p("yanglao", "养老");
+        p("yiliao", "医疗"); p("jiankang", "健康"); p("duanlian", "锻炼");
+        p("yundong", "运动"); p("paobu", "跑步"); p("youyong", "游泳");
+        p("jianshen", "健身"); p("yujia", "瑜伽"); p("lanqiu", "篮球");
+        p("zuqiu", "足球"); p("yumaoqiu", "羽毛球"); p("pingpangqiu", "乒乓球");
+        p("lvyou", "旅游"); p("jingdian", "景点"); p("menpiao", "门票");
+        p("huzhao", "护照"); p("qianzheng", "签证"); p("xingli", "行李");
+        p("beibao", "背包"); p("yusan", "雨伞"); p("xingqiyi", "星期一");
+        p("xingqier", "星期二"); p("xingqisan", "星期三"); p("xingqisi", "星期四");
+        p("xingqiwu", "星期五"); p("xingqiliu", "星期六"); p("xingqitian", "星期天");
+        p("zhoumo", "周末"); p("zhongqiu", "中秋"); p("chunjie", "春节");
+        p("guoqing", "国庆"); p("yuandan", "元旦"); p("shengdan", "圣诞");
+        p("qingrenjie", "情人节"); p("jinianri", "纪念日"); p("jieri", "节日");
+        p("jiaqi", "假期"); p("nianjia", "年假"); p("bingjia", "病假");
+        p("shijia", "事假"); p("chuchai", "出差"); p("jiaban", "加班");
+        p("xiaban", "下班"); p("shangban", "上班"); p("qingtian", "晴天");
+        p("yintian", "阴天"); p("xiaxue", "下雪"); p("guafeng", "刮风");
+        p("wumai", "雾霾"); p("taifeng", "台风"); p("baoyu", "暴雨");
+        p("qiwen", "气温"); p("shidu", "湿度"); p("huawei", "华为");
+        p("sanxing", "三星"); p("xiaomi", "小米"); p("yijia", "一加");
+        p("hongmi", "红米"); p("pingban", "平板"); p("bijiben", "笔记本");
+        p("taishiji", "台式机"); p("yitiji", "一体机"); p("erji", "耳机");
+        p("lanya", "蓝牙"); p("yinxiang", "音箱"); p("chongdianqi", "充电器");
+        p("chongdianbao", "充电宝"); p("shujuxian", "数据线"); p("baohuke", "保护壳");
+        p("ganghuamo", "钢化膜"); p("tiemo", "贴膜"); p("shoujike", "手机壳");
+        p("zhijia", "支架"); p("zidiegan", "自拍杆"); p("neicun", "内存");
+        p("yunxingneicun", "运行内存"); p("cunchu", "存储"); p("rongliang", "容量");
+        p("chuliuqi", "处理器"); p("xianshiqi", "显示器"); p("fenbianlv", "分辨率");
+        p("shuaxinlv", "刷新率"); p("liangdu", "亮度"); p("secai", "色彩");
+        p("xiangsu", "像素"); p("shexiangtou", "摄像头"); p("guangjiao", "广角");
+        p("changjiao", "长焦"); p("weiju", "微距"); p("yejing", "夜景");
+        p("fangdou", "防抖"); p("kuaisuchongdian", "快速充电"); p("wuxianchongdian", "无线充电");
+        p("dianchirongliang", "电池容量"); p("xuhang", "续航"); p("sanre", "散热");
+        p("fangshui", "防水"); p("fangchen", "防尘"); p("kangshuai", "抗摔");
+        p("zhiwen", "指纹"); p("mianburenshi", "面部识别"); p("yuyinzhushou", "语音助手");
+        p("caozuoxitong", "操作系统"); p("yingyong", "应用"); p("yingyongshangdian", "应用商店");
+        p("zhuomian", "桌面"); p("zhuti", "主题"); p("bizhi", "壁纸");
+        p("lingsheng", "铃声"); p("tongzhilan", "通知栏"); p("zhuangtailan", "状态栏");
+        p("xiala", "下拉"); p("shanghua", "上滑"); p("dianji", "点击");
+        p("changan", "长按"); p("shuangji", "双击"); p("suofang", "缩放");
+        p("jietu", "截图"); p("luping", "录屏"); p("fenping", "分屏");
+        p("xiaochuang", "小窗"); p("xuanfuchuang", "悬浮窗"); p("houtai", "后台");
+        p("qingtai", "前台"); p("kaiguan", "开关"); p("shezhi", "设置");
+        p("zhanghao", "账号"); p("mima", "密码"); p("yanzhengma", "验证码");
+        p("denglu", "登录"); p("tuichu", "退出"); p("zhuce", "注册");
+        p("bangding", "绑定"); p("jiebang", "解绑"); p("shimingrenzheng", "实名认证");
+        p("renzheng", "认证"); p("shenfenzheng", "身份证"); p("yinhangka", "银行卡");
+        p("xinyongka", "信用卡"); p("jiejika", "借记卡"); p("huabei", "花呗");
+        p("jiebei", "借呗"); p("baitiao", "白条"); p("fenqi", "分期");
+        p("mianxi", "免息"); p("shouxufei", "手续费"); p("lixi", "利息");
+        p("huankuan", "还款"); p("daikuan", "贷款"); p("edu", "额度");
+        p("xinyong", "信用"); p("zhengxin", "征信"); p("dianmian", "店面");
+        p("guitai", "柜台"); p("huojia", "货架"); p("zhanshiji", "展示机");
+        p("yangji", "样机"); p("xinji", "新机"); p("ershouji", "二手手机");
+        p("fanxinji", "翻新机"); p("quehuo", "缺货"); p("youhuo", "有货");
+        p("xianhuo", "现货"); p("yuding", "预订 预定"); p("dingjin", "定金");
+        p("weikuan", "尾款"); p("quankuan", "全款"); p("shoufu", "首付");
+        p("yuegong", "月供"); p("yuanjia", "原价"); p("xianjia", "现价");
+        p("huodongjia", "活动价"); p("neibujia", "内部价"); p("pijia", "批发价");
+        p("lingshoujia", "零售价"); p("chengbenjia", "成本价"); p("zuidijia", "最低价");
+        p("zuigaojia", "最高价"); p("dijia", "低价"); p("gaojia", "高价");
+        p("pianyi", "便宜"); p("huasuan", "划算"); p("shihui", "实惠");
+        p("xingjiabi", "性价比"); p("youhuijuan", "优惠券"); p("daijinjuan", "代金券");
+        p("dazhe", "打折"); p("manjian", "满减"); p("fanxian", "返现");
+        p("zengpin", "赠品"); p("zengsong", "赠送"); p("libao", "礼包");
+        p("lihe", "礼盒"); p("choujiang", "抽奖"); p("zhongjiang", "中奖");
+        p("miaosha", "秒杀"); p("tuangou", "团购"); p("pindan", "拼单");
+        p("kanjia", "砍价"); p("yijiuhuanxin", "以旧换新"); p("huishou", "回收");
+        p("gujia", "估价"); p("zhihuan", "置换"); p("butie", "补贴");
+        p("guobu", "国补"); p("zhengfubutie", "政府补贴"); p("xiaofei", "消费");
+        p("xiaofeijuan", "消费券"); p("yanbao", "延保"); p("suipingxian", "碎屏险");
+        p("yiwaisunhuai", "意外损坏"); p("jianxiu", "检修"); p("genghuan", "更换");
+        p("peijian", "配件"); p("yuanzhuang", "原装"); p("feiyuanzhuang", "非原装");
+        p("shouhoufuwu", "售后服务"); p("fuwuzhongxin", "服务中心"); p("weixiudian", "维修店");
+        p("baoxiuqi", "保修期"); p("sanbao", "三包"); p("weixiufei", "维修费");
+        p("renggongfei", "人工费"); p("cailiaofei", "材料费"); p("jiancefei", "检测费");
+        p("shangmen", "上门"); p("youji", "邮寄"); p("shunfeng", "顺丰");
+        p("jingdong", "京东"); p("taobao", "淘宝"); p("pinduoduo", "拼多多");
+        p("meituan", "美团"); p("douyin", "抖音"); p("kuaishou", "快手");
+        p("xiaohongshu", "小红书"); p("weibo", "微博"); p("zhihu", "知乎");
+        p("manmankan", "慢慢看"); p("suibiankan", "随便看"); p("tiyan", "体验");
+        p("duibi", "对比"); p("tuijian", "推荐"); p("jianyi", "建议");
+        p("kaolv", "考虑"); p("dinggou", "订购"); p("xiadan", "下单");
+        p("tuiding", "退订"); p("shouhuo", "收货"); p("fahuo", "发货");
+        p("songhuo", "送货"); p("tiaoshi", "调试"); p("shuoming", "说明");
+        p("shuomingshu", "说明书"); p("baozhuang", "包装"); p("hezi", "盒子");
+        p("dianzifapiao", "电子发票"); p("zhizhifapiao", "纸质发票"); p("taitou", "抬头");
+        p("shuihao", "税号"); p("xiaoliang", "销量"); p("xiaoshouliang", "销售量");
+        p("yingyee", "营业额"); p("lirun", "利润"); p("maoli", "毛利");
+        p("jinglirun", "净利润"); p("chengben", "成本"); p("feiyong", "费用");
+        p("zudian", "租金"); p("shuidianfei", "水电费"); p("jixiao", "绩效");
+        p("kaohe", "考核"); p("paixu", "排序"); p("paiming", "排名");
+        p("diyi", "第一"); p("dier", "第二"); p("disan", "第三");
+        p("zuigao", "最高"); p("zuidi", "最低"); p("pingjun", "平均");
+        p("zongji", "总计"); p("heji", "合计"); p("xiaoji", "小计");
+        p("shuliang", "数量"); p("danjia", "单价"); p("zongjia", "总价");
+        p("zongshu", "总数"); p("baifenbi", "百分比"); p("zengzhang", "增长");
+        p("xiajiang", "下降"); p("tongbi", "同比"); p("huanbi", "环比");
+        p("feichang", "非常"); p("tebie", "特别"); p("youqi", "尤其");
+        p("jiben", "基本"); p("dagai", "大概"); p("keneng", "可能");
+        p("yiding", "一定"); p("kenengxing", "可能性"); p("biran", "必然");
+        p("dangran", "当然"); p("guoran", "果然"); p("juran", "居然");
+        p("faner", "反而"); p("erqie", "而且"); p("bingqie", "并且");
+        p("huozhe", "或者"); p("haishi", "还是"); p("yaome", "要么");
+        p("buran", "不然"); p("fanzhi", "反之"); p("zongzhi", "总之");
+        p("biru", "比如"); p("liru", "例如"); p("shouxian", "首先");
+        p("qici", "其次"); p("zuihou", "最后"); p("ranhou", "然后");
+        p("jiezhe", "接着"); p("lingwai", "另外"); p("chule", "除了");
+        p("guanyu", "关于"); p("duiyu", "对于"); p("genju", "根据");
+        p("tongguo", "通过"); p("jiran", "既然"); p("suiran", "虽然");
+        p("buguo", "不过"); p("raner", "然而"); p("jishi", "即使");
+        p("wulun", "无论"); p("buguan", "不管"); p("zhiyao", "只要");
+        p("zhiyou", "只有"); p("caineng", "才能"); p("gengjia", "更加");
+        p("yuelaiyue", "越来越"); p("chabuduo", "差不多"); p("chadian", "差点");
+        p("jihu", "几乎"); p("wanquan", "完全"); p("quanbu", "全部");
+        p("suoyou", "所有"); p("renhe", "任何"); p("meige", "每个");
+        p("gezhong", "各种"); p("mouge", "某个"); p("qita", "其他");
+        p("lingyige", "另一个"); p("kanjian", "看见"); p("tingjian", "听见");
+        p("ganjue", "感觉"); p("renshi", "认识"); p("jide", "记得");
+        p("wangji", "忘记"); p("xiangqi", "想起"); p("huixiang", "回想");
+        p("sikao", "思考"); p("yanjiu", "研究"); p("fenxi", "分析");
+        p("pandan", "判断"); p("pinggu", "评估"); p("yuce", "预测");
+        p("zhixing", "执行"); p("luoshi", "落实"); p("tuijin", "推进");
+        p("jiaofu", "交付"); p("tijiao", "提交"); p("shenhe", "审核");
+        p("shenpi", "审批"); p("jujue", "拒绝"); p("jieshou", "接受");
+        p("tongyi", "同意"); p("fandui", "反对"); p("zhichi", "支持");
+        p("peihe", "配合"); p("xiezuo", "协作"); p("goutong", "沟通");
+        p("jiaoliu", "交流"); p("taolun", "讨论"); p("shangliang", "商量");
+        p("xieshang", "协商"); p("tanpan", "谈判"); p("qianyue", "签约");
+        p("xieyi", "协议"); p("tiaokuan", "条款"); p("yiwu", "义务 义乌");
+        p("quanli", "权利"); p("zeren", "责任"); p("fengxian", "风险");
+        p("sunshi", "损失"); p("peichang", "赔偿"); p("buchang", "补偿");
+        p("jiangli", "奖励"); p("chufa", "处罚"); p("biaoyang", "表扬");
+        p("piping", "批评"); p("zhongyao", "重要"); p("guanjian", "关键");
+        p("hexin", "核心"); p("zhuyao", "主要"); p("ciyao", "次要");
+        p("putong", "普通"); p("teshu", "特殊"); p("yiban", "一般");
+        p("changjian", "常见"); p("hanjian", "罕见"); p("xinying", "新颖");
+        p("chuantong", "传统"); p("xiandai", "现代"); p("gaoji", "高级");
+        p("diji", "低级"); p("jiandan", "简单"); p("fuza", "复杂");
+        p("rongyi", "容易"); p("kunnan", "困难"); p("qingyi", "轻易");
+        p("weixian", "危险"); p("shushi", "舒适"); p("ganjing", "干净");
+        p("zhengjie", "整洁"); p("anjing", "安静"); p("renao", "热闹");
+        p("lengqing", "冷清"); p("fanhua", "繁华"); p("pianpi", "偏僻");
+        p("mafan", "麻烦"); p("shengshi", "省事"); p("feishi", "费事");
+        p("zhunshi", "准时"); p("chidao", "迟到"); p("tiqian", "提前");
+        p("tuichi", "推迟"); p("yanqi", "延期"); p("linshi", "临时");
+        p("changqi", "长期"); p("duanqi", "短期"); p("yongjiu", "永久");
+        p("zhanshi", "暂时"); p("yongyuan", "永远"); p("cengjing", "曾经");
+        p("jianglai", "将来"); p("weilai", "未来"); p("guoqu", "过去");
+        p("beijing", "北京"); p("shanghai", "上海"); p("guangzhou", "广州");
+        p("shenzhen", "深圳"); p("hangzhou", "杭州"); p("nanjing", "南京");
+        p("chengdu", "成都"); p("chongqing", "重庆"); p("wuhan", "武汉");
+        p("suzhou", "苏州"); p("tianjin", "天津"); p("qingdao", "青岛");
+        p("dalian", "大连"); p("xiamen", "厦门"); p("fuzhou", "福州");
+        p("jinan", "济南"); p("zhengzhou", "郑州"); p("changsha", "长沙");
+        p("hefei", "合肥"); p("kunming", "昆明"); p("guiyang", "贵阳");
+        p("nanning", "南宁"); p("haikou", "海口"); p("sanya", "三亚");
+        p("haerbin", "哈尔滨"); p("changchun", "长春"); p("shenyang", "沈阳");
+        p("shijiazhuang", "石家庄"); p("taiyuan", "太原"); p("lanzhou", "兰州");
+        p("wulumuqi", "乌鲁木齐"); p("huhehaote", "呼和浩特"); p("yinchuan", "银川");
+        p("xining", "西宁"); p("lasa", "拉萨"); p("nanchang", "南昌");
+        p("wuxi", "无锡"); p("ningbo", "宁波"); p("wenzhou", "温州");
+        p("foshan", "佛山"); p("dongguan", "东莞"); p("zhuhai", "珠海");
+        p("zhongshan", "中山"); p("huizhou", "惠州"); p("jiaxing", "嘉兴");
+        p("shaoxing", "绍兴"); p("jinhua", "金华"); p("linyi", "临沂");
+        p("weifang", "潍坊"); p("yantai", "烟台"); p("luoyang", "洛阳");
+        p("tangshan", "唐山"); p("baoding", "保定"); p("langfang", "廊坊");
+        p("qinhuangdao", "秦皇岛"); p("handan", "邯郸"); p("cangzhou", "沧州");
+        p("hengshui", "衡水"); p("xingtai", "邢台"); p("zhangjiakou", "张家口");
+        p("chengde", "承德"); p("woyao", "我要"); p("niyao", "你要");
+        p("woxiang", "我想"); p("woqu", "我去"); p("niqu", "你去");
+        p("wolai", "我来"); p("nilai", "你来"); p("wokan", "我看");
+        p("nikan", "你看"); p("haode", "好的"); p("haoba", "好吧");
+        p("meiwenti", "没问题"); p("youwenti", "有问题"); p("zenmeban", "怎么办");
+        p("shenmeshihou", "什么时候"); p("duoshaoqian", "多少钱"); p("zenmemai", "怎么卖");
+        p("nalimai", "哪里卖"); p("youmeiyou", "有没有"); p("shibushi", "是不是");
+        p("duibudui", "对不对"); p("haobuhao", "好不好"); p("keyima", "可以吗");
+        p("xingbuxing", "行不行"); p("zhidaole", "知道了"); p("mingbaile", "明白了");
+        p("tingdongle", "听懂了"); p("kandongle", "看懂了"); p("xuehuile", "学会了");
+        p("maidaole", "买到了"); p("shoudaole", "收到了"); p("fageini", "发给你");
+        p("geiwo", "给我"); p("bangwo", "帮我"); p("dengyixia", "等一下");
+        p("shaodengyixia", "稍等一下"); p("mashangjiulai", "马上就来"); p("woxianzoule", "我先走了");
+        p("huitouliao", "回头聊"); p("wanan", "晚安"); p("zaoan", "早安");
+        p("wuan", "午安"); p("zaijian", "再见"); p("huijian", "回见");
+        p("baozhong", "保重"); p("jiayou", "加油"); p("xinkule", "辛苦了");
+        p("mafannile", "麻烦你了"); p("bukeqi", "不客气"); p("meishi", "没事");
+        p("meishier", "没事儿"); p("zhendema", "真的吗"); p("zhende", "真的");
+        p("jiade", "假的"); p("haoxiang", "好像"); p("kending", "肯定");
+        p("dangranle", "当然了"); p("nvhai", "女孩"); p("nanhai", "男孩");
+        p("lvse", "绿色"); p("lvdeng", "绿灯"); p("hongdeng", "红灯");
+        p("huangdeng", "黄灯"); p("banmaxian", "斑马线"); p("honglvdeng", "红绿灯");
+
+        p("huijia", "回家"); p("chifan", "吃饭"); p("heshui", "喝水");
+        p("shuijiao", "睡觉"); p("qichuang", "起床"); p("shangxue", "上学");
+        p("fangxue", "放学"); p("chumen", "出门"); p("jinmen", "进门");
+        p("kaiche", "开车"); p("zuoche", "坐车"); p("zoulu", "走路");
+        p("sanbu", "散步"); p("guangjie", "逛街"); p("maicai", "买菜");
+        p("zuofan", "做饭"); p("xiyifu", "洗衣服"); p("saodi", "扫地");
+        p("tuodi", "拖地"); p("shoushi", "收拾"); p("zhengli", "整理");
+        p("huazhuang", "化妆"); p("xizao", "洗澡"); p("shuaya", "刷牙");
+        p("xilian", "洗脸"); p("xitou", "洗头"); p("lifa", "理发");
+        p("kanbing", "看病"); p("chiyao", "吃药"); p("zhuyuan", "住院");
+        p("chuyuan", "出院"); p("yiqi", "一起"); p("yikuai", "一块");
+        p("yixie", "一些"); p("yidian", "一点"); p("yixia", "一下");
+        p("yihui", "一会"); p("yihuir", "一会儿"); p("zhege", "这个");
+        p("nage", "那个"); p("zhexie", "这些"); p("naxie", "那些");
+        p("zheli", "这里"); p("nalier", "哪儿");
+
 
         // Single syllables.
         p("a", "啊 阿 呵"); p("ai", "爱 哎 挨 矮 艾"); p("an", "安 按 案 暗 岸");
@@ -284,12 +490,12 @@ final class ImeDictionary {
         p("bing", "并 病 冰 兵 饼 丙"); p("bo", "波 博 播 拨 薄 伯 泊");
         p("bu", "不 部 步 布 补 捕"); p("cai", "才 菜 采 材 财 猜 裁");
         p("can", "参 餐 残 蚕 惨"); p("cang", "藏 仓 苍 舱"); p("cao", "草 操 曹 槽");
-        p("ce", "测 侧 策 册 厕"); p("ceng", "层 曾 蹭"); p("cha", "查 茶 差 插 察 叉");
+        p("ce", "测 侧 策 册 厕"); p("cen", "岑"); p("ceng", "层 曾 蹭"); p("cha", "查 茶 差 插 察 叉");
         p("chai", "拆 柴 差"); p("chan", "产 颤 缠 铲 阐"); p("chang", "长 场 常 唱 厂 尝 肠");
         p("chao", "超 朝 潮 抄 炒 吵"); p("che", "车 撤 彻 扯"); p("chen", "陈 沉 晨 尘 臣 趁");
         p("cheng", "成 城 程 称 乘 承 诚 橙"); p("chi", "吃 持 迟 尺 齿 池 赤 翅");
         p("chong", "重 冲 充 虫 崇 宠"); p("chou", "抽 愁 仇 丑 臭 筹");
-        p("chu", "出 处 除 初 触 储 厨 础"); p("chuan", "传 穿 船 川 串 喘");
+        p("chu", "出 处 除 初 触 储 厨 础"); p("chuai", "揣 踹"); p("chuan", "传 穿 船 川 串 喘");
         p("chuang", "创 床 窗 闯 疮"); p("chui", "吹 垂 锤"); p("chun", "春 纯 唇 蠢");
         p("ci", "次 此 词 刺 辞 磁 慈"); p("cong", "从 丛 匆 聪 葱");
         p("cou", "凑"); p("cu", "粗 促 醋 簇"); p("cun", "存 村 寸");
@@ -297,7 +503,7 @@ final class ImeDictionary {
         p("dan", "但 单 担 淡 蛋 弹 胆 丹"); p("dang", "当 党 档 挡 荡");
         p("dao", "到 道 倒 刀 导 岛 盗 稻"); p("de", "的 得 德 地");
         p("dei", "得"); p("deng", "等 灯 登 邓 瞪 凳"); p("di", "地 第 低 底 弟 递 滴 敌 迪");
-        p("dian", "点 电 店 典 垫 殿 颠"); p("diao", "调 掉 吊 雕 钓 刁");
+        p("dia", "嗲"); p("dian", "点 电 店 典 垫 殿 颠"); p("diao", "调 掉 吊 雕 钓 刁");
         p("die", "跌 叠 碟 爹 蝶"); p("ding", "定 顶 丁 订 钉 鼎");
         p("dong", "东 动 懂 冬 洞 冻 栋"); p("dou", "都 斗 豆 抖 逗 陡");
         p("du", "度 读 独 毒 肚 堵 渡 杜"); p("duan", "段 短 断 端 锻");
@@ -347,7 +553,7 @@ final class ImeDictionary {
         p("lian", "联 连 练 脸 恋 廉 链 莲 帘"); p("liang", "两 量 亮 凉 梁 良 粮 谅 辆");
         p("liao", "聊 料 疗 辽 廖 撩"); p("lie", "列 烈 裂 猎 劣");
         p("lin", "林 临 邻 淋 琳 鳞 麟"); p("ling", "领 零 灵 另 龄 铃 凌 陵 玲 菱");
-        p("liu", "六 流 留 刘 柳 溜 硫 瘤"); p("long", "龙 隆 笼 聋 拢 陇");
+        p("liu", "六 流 留 刘 柳 溜 硫 瘤"); p("lo", "咯"); p("long", "龙 隆 笼 聋 拢 陇");
         p("lou", "楼 漏 搂 陋 篓"); p("lu", "路 录 陆 露 鹿 卢 炉 卤 鲁 碌");
         p("lv", "绿 律 旅 吕 屡 滤 铝"); p("luan", "乱 卵 峦 孪");
         p("lue", "略 掠"); p("lun", "论 轮 伦 沦"); p("luo", "落 罗 络 骆 萝 锣 逻 裸");
@@ -386,7 +592,7 @@ final class ImeDictionary {
         p("rao", "绕 饶 扰 娆"); p("re", "热 惹"); p("ren", "人 任 认 忍 仁 刃 纫 妊");
         p("reng", "仍 扔"); p("ri", "日"); p("rong", "容 溶 荣 融 绒 戎 冗 蓉");
         p("rou", "肉 柔 揉 蹂"); p("ru", "如 入 乳 儒 辱 茹 汝 褥");
-        p("ruan", "软 阮"); p("rui", "瑞 睿 芮 蕊 锐"); p("run", "润 闰");
+        p("rua", "挼"); p("ruan", "软 阮"); p("rui", "瑞 睿 芮 蕊 锐"); p("run", "润 闰");
         p("ruo", "若 弱 诺"); p("sa", "撒 洒 萨 飒"); p("sai", "赛 塞 腮 鳃");
         p("san", "三 散 伞 叁"); p("sang", "桑 丧 嗓"); p("sao", "扫 骚 嫂 搔 臊");
         p("se", "色 涩 瑟 塞"); p("sen", "森"); p("seng", "僧");
@@ -416,7 +622,7 @@ final class ImeDictionary {
         p("wen", "问 文 闻 温 稳 纹 吻 蚊 雯"); p("weng", "翁 嗡 瓮");
         p("wo", "我 握 窝 卧 沃 涡 蜗"); p("wu", "无 五 物 午 务 武 屋 误 伍 舞 雾 悟 勿 吴 巫 乌 侮");
         p("xi", "西 喜 系 细 希 息 洗 戏 吸 稀 溪 牺 夕 昔 惜 席 袭 媳 熙 析 锡 膝 嘻");
-        p("xia", "下 夏 虾 吓 峡 霞 瞎 侠 辖"); p("xian", "先 线 现 限 险 鲜 县 显 献 仙 弦 嫌 咸 贤 纤 宪 陷 羡");
+        p("xia", "下 夏 虾 吓 峡 霞 瞎 侠 辖"); p("xian", "先 线 现 限 险 鲜 县 显 献 仙 弦 嫌 咸 贤 纤 宪 陷 羡 西安");
         p("xiang", "想 向 相 香 像 项 响 乡 象 享 箱 详 祥 巷 翔 镶");
         p("xiao", "小 笑 校 效 消 晓 销 萧 孝 啸 宵 潇 逍");
         p("xie", "些 写 谢 鞋 协 斜 泄 卸 械 歇 蟹 邪 胁 屑 携");
@@ -442,7 +648,7 @@ final class ImeDictionary {
         p("zeng", "增 赠 曾 憎 锃"); p("zha", "炸 扎 渣 榨 闸 眨 栅 诈 乍");
         p("zhai", "摘 宅 债 窄 斋 寨"); p("zhan", "站 战 展 占 斩 沾 粘 盏 栈 颤 绽 詹");
         p("zhang", "张 章 长 涨 帐 账 掌 仗 障 彰 樟 瘴");
-        p("zhao", "找 照 招 赵 朝 召 兆 沼 昭 罩 肇"); p("zhe", "这 者 折 哲 遮 蔗 辙 浙 辄");
+        p("zhao", "找 照 招 赵 朝 召 兆 沼 昭 罩 肇"); p("zhe", "这 者 折 哲 遮 蔗 辙 浙 辄"); p("zhei", "这");
         p("zhen", "真 镇 阵 针 珍 诊 震 振 侦 贞 枕 斟 甄 臻");
         p("zheng", "正 政 整 证 争 征 郑 蒸 挣 帧 筝 怔 铮");
         p("zhi", "之 只 知 直 指 至 志 制 质 治 致 智 置 职 执 纸 值 止 支 汁 枝 织 脂 秩 殖 滞 峙 掷 炙");

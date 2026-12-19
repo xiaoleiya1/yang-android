@@ -16,6 +16,7 @@ import android.content.res.ColorStateList;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.inputmethodservice.InputMethodService;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -25,8 +26,10 @@ import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.text.SpannableString;
 import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.text.style.RelativeSizeSpan;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -39,46 +42,63 @@ import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.yang.controller.MainActivity;
 import com.yang.controller.Ui;
 
 import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * YANG 输入法 6.2 — WeChat-IME style layout: light grey base,
- * white rounded keys, grey side keys.
+ * YANG 输入法 6.3 — same visual spec as iOS: light grey base
+ * (#E9EBEF), white rounded keys, grey function keys
+ * (#D3D7DE), radius 10, light shadow. Default keyboard is
+ * the 9-key (T9) pad (left punctuation column, 3x3 letter
+ * groups, right delete/retype/emoji, bottom
+ * 符号/123/空格/中英/换行）; 26-key pinyin and English are
+ * selectable in 键盘选择 and persisted. The top-left button
+ * expands a 4x2 function-card panel; the circular toolbar
+ * shows only a few tools by default and is customizable
+ * （定制工具栏， persisted). Long-pressing space starts voice
+ * input, releasing stops and commits.
  *
- * Default keyboard is the 9-key (T9) pad: tapping a letter
- * group appends its digit to an internal buffer and candidates
- * come from ImeDictionary entries whose pinyin T9 signature
- * starts with those digits (spelling chips filter further).
- * 26-key pinyin and English are selectable in 键盘选择 and
- * persisted. The top-left button expands a 4x2 function-card
- * panel; the circular toolbar shows only a few tools by
- * default and is customizable （定制工具栏， persisted).
- * Long-pressing space starts voice input (mic on the space
- * key), releasing stops and commits; short press is space /
- * first candidate. Voice uses the system SpeechRecognizer
- * (offline model engine not linked yet, labelled honestly).
+ * Engine (ImeEngine, architecture borrowed from studying
+ * rime/librime + trime + fcitx5-android, original code):
+ * the pinyin/T9 buffer is segmented by DP into syllable /
+ * word / 简拼 / unfinished-tail edges; whole-sentence best
+ * path first, then first-segment words. Picking a candidate
+ * consumes only its own segment (Candidate.consumed), the
+ * remainder keeps composing — long sentences never run out
+ * of candidates (the 6.2 whole-string-match bug). Picked
+ * words are learned （选词调频， SharedPreferences).
  *
- * Input reliability (the 6.1 "键盘输入不了" fix): the pinyin /
- * T9 buffer is internal only — no setComposingText dependency,
- * so editors that mishandle composing regions cannot swallow
- * keystrokes; candidates show in our own bar and commit with
- * commitText whose boolean result is checked, falling back to
- * hardware key events when an editor refuses text (TYPE_NULL
- * fields etc.). The input view is built once and refreshed in
- * place (toolbar/body/candidates), never swapped wholesale via
- * setInputView on mode/voice changes, so key listeners are
- * never lost to a view rebuild.
+ * Feel: candidate bar and toolbar share one fixed-height
+ * slot and morph (crossfade/slide) instead of jumping;
+ * candidates scroll horizontally with an expand-to-grid
+ * button and a highlighted first candidate; keys scale +
+ * darken on press with haptic feedback; delete long-press
+ * repeats with acceleration; space slides the cursor;
+ * 26-key letters swipe-up / long-press for symbols; panels
+ * slide/fade in. The input view is built once and refreshed
+ * in place, never swapped wholesale, so state and listeners
+ * survive mode changes.
+ *
+ * Voice: system SpeechRecognizer (on-device recognizer
+ * preferred on API 31+, regular as fallback), permission
+ * checked with a guided fix, RMS waveform, partial results
+ * previewed as composing text, fresh recognizer per session
+ * destroyed after use, plain-Chinese errors. The offline
+ * model engine is not linked yet — labelled honestly.
  */
 public class YangImeService extends InputMethodService {
 
@@ -130,12 +150,30 @@ public class YangImeService extends InputMethodService {
     private final Set<String> toolbarTools = new LinkedHashSet<>();
 
     private LinearLayout inner;
+    private FrameLayout topBar;
+    private HorizontalScrollView toolbarScrollView;
     private LinearLayout toolbarRow;
     private LinearLayout candidateBar;
+    private HorizontalScrollView candidateScroll;
     private LinearLayout body;
     private LinearLayout candidateRow;
     private TextView statusView;
     private TextView voiceStopView;
+    private TextView expandButton;
+    private WaveView waveView;
+    private boolean chromeCandidatesShown;
+    private boolean chromeInitialized;
+    private int lastBodyMode = -1;
+    private boolean lastExpanded;
+    private boolean candidateExpanded;
+    private boolean hapticsEnabled = true;
+
+    /** 选词调频： picked-word counts, persisted as JSON. */
+    private final Map<String, Integer> learned =
+            new HashMap<>();
+    private int learningVersion;
+    private String candidateCacheKey = "";
+    private List<ImeEngine.Candidate> candidateCache;
 
     /** 26-key pinyin buffer (internal, never composing text). */
     private final StringBuilder composing = new StringBuilder();
@@ -151,6 +189,28 @@ public class YangImeService extends InputMethodService {
     private boolean listening;
     private boolean spaceVoiceActive;
     private long voiceStartedAt;
+    private boolean recognizerOnDevice;
+    private boolean voiceForceRegular;
+    private boolean voiceRetryUsed;
+    private boolean voicePreview;
+    private final Runnable voiceStopTimeout = () -> {
+        if (listening) {
+            listening = false;
+            spaceVoiceActive = false;
+            clearVoicePreview();
+            statusText = "语音识别无结果，再试一次";
+            destroyRecognizer();
+            rebuildToolbar();
+            updateCandidates();
+        }
+    };
+    private final Runnable voiceWatchdog = () -> {
+        if (listening) {
+            statusText = "语音超时，已停止";
+            stopVoiceNow();
+            updateCandidates();
+        }
+    };
     private final Handler handler = new Handler(Looper.getMainLooper());
     private VoiceModelManager voiceModels;
     private ClipboardManager clipboard;
@@ -170,6 +230,8 @@ public class YangImeService extends InputMethodService {
         heightScale = prefs.getFloat("height", 1f);
         floatBottomDp = prefs.getInt("float_bottom", 24);
         kbType = prefs.getInt("kb_type", KB_T9);
+        hapticsEnabled = prefs.getBoolean("haptics", true);
+        loadLearning();
         mode = kbType == KB_EN ? MODE_EN : MODE_PINYIN;
         loadToolbarTools();
         voiceModels = new VoiceModelManager(this);
@@ -195,6 +257,7 @@ public class YangImeService extends InputMethodService {
 
     @Override
     public void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
         if (clipboard != null) {
             clipboard.removePrimaryClipChangedListener(clipListener);
         }
@@ -233,6 +296,7 @@ public class YangImeService extends InputMethodService {
 
     @Override
     public void onFinishInputView(boolean finishingInput) {
+        clearVoicePreview();
         stopVoice();
         clearBuffers();
         super.onFinishInputView(finishingInput);
@@ -257,6 +321,56 @@ public class YangImeService extends InputMethodService {
         t9Digits.setLength(0);
         t9Filter = "";
         currentWord.setLength(0);
+        candidateExpanded = false;
+    }
+
+    // ------------------------------------------------------------ learning
+
+    private void loadLearning() {
+        learned.clear();
+        try {
+            JSONObject json = new JSONObject(
+                    prefs.getString("ime_learned", "{}"));
+            java.util.Iterator<String> keys = json.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                int count = json.optInt(key);
+                if (count > 0) learned.put(key, count);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void learnWord(String text) {
+        if (text == null || text.isEmpty()
+                || text.length() > 8) {
+            return;
+        }
+        learned.merge(text, 1, Integer::sum);
+        if (learned.size() > 600) {
+            // Prune the least-used quarter.
+            List<Map.Entry<String, Integer>> entries =
+                    new ArrayList<>(learned.entrySet());
+            entries.sort(Map.Entry.comparingByValue());
+            for (int i = 0; i < entries.size() / 4; i++) {
+                learned.remove(entries.get(i).getKey());
+            }
+        }
+        learningVersion++;
+        try {
+            JSONObject json = new JSONObject();
+            for (Map.Entry<String, Integer> e
+                    : learned.entrySet()) {
+                json.put(e.getKey(), e.getValue());
+            }
+            prefs.edit().putString("ime_learned",
+                    json.toString()).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private ImeEngine.Learning learning() {
+        return text -> learned.getOrDefault(text, 0);
     }
 
     // ------------------------------------------------------------ colors
@@ -310,9 +424,69 @@ public class YangImeService extends InputMethodService {
                         ? 0x33FFFFFF : 0x1F1F2328), null, mask));
     }
 
+    private GradientDrawable pressedKeyBg(int style,
+                                          float radiusDp) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(Ui.dp(this, radiusDp));
+        if (style == KEY_GREY) {
+            bg.setColor(dark() ? 0xFF4A4F58 : 0xFFB9BFC9);
+        } else if (style == KEY_ACCENT) {
+            bg.setColor(dark() ? 0xFF3E7A67 : 0xFFBDEBD3);
+        } else {
+            bg.setColor(dark() ? 0xFF3A3E46 : 0xFFDDE1E8);
+        }
+        return bg;
+    }
+
+    private void haptic(View view) {
+        if (!hapticsEnabled) return;
+        view.performHapticFeedback(
+                HapticFeedbackConstants.KEYBOARD_TAP);
+    }
+
+    /** Press visual: shrink slightly + darken, spring back
+     *  on release. Every key/chip/card goes through here so
+     *  a tap always visibly and tangibly lands. */
+    private void pressVisual(View view, int style,
+                             float radiusDp, boolean pressed) {
+        view.setBackground(pressed
+                ? pressedKeyBg(style, radiusDp)
+                : keyBg(style, radiusDp));
+        view.animate()
+                .scaleX(pressed ? 0.94f : 1f)
+                .scaleY(pressed ? 0.94f : 1f)
+                .setDuration(pressed ? 60 : 130)
+                .start();
+    }
+
+    /** Default press feedback for click-driven views; the
+     *  listener returns false so clicks/long-clicks still
+     *  fire normally. */
+    private void attachPressFeedback(View view, int style,
+                                     float radiusDp) {
+        view.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    pressVisual(v, style, radiusDp, true);
+                    haptic(v);
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    pressVisual(v, style, radiusDp, false);
+                    break;
+                default:
+                    break;
+            }
+            return false;
+        });
+    }
+
     // ------------------------------------------------------------ root / chrome
 
     private View buildRoot() {
+        chromeInitialized = false;
+        lastBodyMode = -1;
+        lastExpanded = false;
         FrameLayout outer = new FrameLayout(this);
         outer.setBackgroundColor(Color.TRANSPARENT);
         inner = new LinearLayout(this);
@@ -326,28 +500,39 @@ public class YangImeService extends InputMethodService {
         int pad = Ui.dp(this, 5);
         inner.setPadding(pad, pad, pad, pad);
 
+        // Fixed-height top slot: toolbar and candidate bar
+        // share it and morph (crossfade/slide) so the
+        // keyboard never jumps when composing starts/stops.
+        topBar = new FrameLayout(this);
+        topBar.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, 50)));
+
         // Circular toolbar (default few tools, customizable).
-        HorizontalScrollView toolbarScroll =
-                new HorizontalScrollView(this);
-        toolbarScroll.setHorizontalScrollBarEnabled(false);
+        toolbarScrollView = new HorizontalScrollView(this);
+        toolbarScrollView.setHorizontalScrollBarEnabled(false);
         toolbarRow = new LinearLayout(this);
         toolbarRow.setOrientation(LinearLayout.HORIZONTAL);
         toolbarRow.setGravity(Gravity.CENTER_VERTICAL);
-        toolbarScroll.addView(toolbarRow);
-        inner.addView(toolbarScroll);
-        // Keep a handle for visibility toggling via the scroll.
-        toolbarRow.setTag(toolbarScroll);
+        toolbarScrollView.addView(toolbarRow);
+        topBar.addView(toolbarScrollView,
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Candidate bar (replaces toolbar while composing,
-        // like WeChat IME).
+        // Candidate bar (morphs in over the toolbar while
+        // composing, like WeChat IME).
         candidateBar = new LinearLayout(this);
         candidateBar.setOrientation(LinearLayout.HORIZONTAL);
         candidateBar.setGravity(Gravity.CENTER_VERTICAL);
-        candidateBar.setMinimumHeight(Ui.dp(this, 46));
         statusView = new TextView(this);
         statusView.setTextSize(14);
         statusView.setTextColor(mutedColor());
         statusView.setPadding(Ui.dp(this, 8), 0, Ui.dp(this, 4), 0);
+        statusView.setSingleLine(true);
+        statusView.setMaxWidth(Ui.dp(this, 120));
+        statusView.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
         statusView.setClickable(true);
         statusView.setFocusable(false);
         statusView.setOnClickListener(v -> {
@@ -357,14 +542,43 @@ public class YangImeService extends InputMethodService {
             }
         });
         candidateBar.addView(statusView);
-        HorizontalScrollView scroll = new HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
+        waveView = new WaveView(this);
+        waveView.setVisibility(View.GONE);
+        candidateBar.addView(waveView,
+                new LinearLayout.LayoutParams(
+                        Ui.dp(this, 76), Ui.dp(this, 36)));
+        candidateScroll = new HorizontalScrollView(this);
+        candidateScroll.setHorizontalScrollBarEnabled(false);
         candidateRow = new LinearLayout(this);
         candidateRow.setOrientation(LinearLayout.HORIZONTAL);
         candidateRow.setGravity(Gravity.CENTER_VERTICAL);
-        scroll.addView(candidateRow);
-        candidateBar.addView(scroll, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        candidateScroll.addView(candidateRow);
+        candidateBar.addView(candidateScroll,
+                new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT,
+                        1f));
+        expandButton = new TextView(this);
+        expandButton.setText("⌄");
+        expandButton.setTextSize(18);
+        expandButton.setTextColor(inkColor());
+        expandButton.setGravity(Gravity.CENTER);
+        expandButton.setBackground(keyBg(KEY_GREY, 999));
+        expandButton.setClickable(true);
+        expandButton.setFocusable(false);
+        LinearLayout.LayoutParams expandParams =
+                new LinearLayout.LayoutParams(
+                        Ui.dp(this, 38), Ui.dp(this, 38));
+        expandParams.setMargins(Ui.dp(this, 3), 0,
+                Ui.dp(this, 3), 0);
+        expandButton.setLayoutParams(expandParams);
+        expandButton.setOnClickListener(v -> {
+            candidateExpanded = !candidateExpanded;
+            haptic(v);
+            rebuildBody();
+            updateCandidates();
+        });
+        attachPressFeedback(expandButton, KEY_GREY, 999);
+        candidateBar.addView(expandButton);
         voiceStopView = new TextView(this);
         voiceStopView.setText("停止");
         voiceStopView.setTextSize(14);
@@ -376,8 +590,14 @@ public class YangImeService extends InputMethodService {
         voiceStopView.setClickable(true);
         voiceStopView.setFocusable(false);
         voiceStopView.setOnClickListener(v -> stopVoice());
+        attachPressFeedback(voiceStopView, KEY_WHITE, 999);
         candidateBar.addView(voiceStopView);
-        inner.addView(candidateBar);
+        candidateBar.setVisibility(View.GONE);
+        topBar.addView(candidateBar,
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+        inner.addView(topBar);
 
         body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
@@ -421,22 +641,69 @@ public class YangImeService extends InputMethodService {
     }
 
     private void updateChrome() {
-        if (toolbarRow == null || candidateBar == null) return;
-        View toolbarScroll = (View) toolbarRow.getTag();
+        if (toolbarScrollView == null || candidateBar == null) {
+            return;
+        }
         boolean showCandidates = !isPanelMode()
                 && (hasBuffer() || listening
                         || !statusText.isEmpty()
                         || mode == MODE_HAND);
-        if (toolbarScroll != null) {
-            toolbarScroll.setVisibility(isPanelMode()
-                    || showCandidates ? View.GONE : View.VISIBLE);
-        }
-        candidateBar.setVisibility(showCandidates
-                ? View.VISIBLE : View.GONE);
         if (voiceStopView != null) {
             voiceStopView.setVisibility(listening
                     ? View.VISIBLE : View.GONE);
         }
+        if (expandButton != null) {
+            expandButton.setVisibility(hasBuffer() && !listening
+                    ? View.VISIBLE : View.GONE);
+            expandButton.setText(candidateExpanded ? "⌃" : "⌄");
+        }
+        if (waveView != null) {
+            waveView.setVisibility(listening
+                    ? View.VISIBLE : View.GONE);
+            if (!listening) waveView.reset();
+        }
+        // Panel pages carry their own header; the top slot
+        // collapses entirely there.
+        topBar.setVisibility(isPanelMode()
+                ? View.GONE : View.VISIBLE);
+        if (isPanelMode()) {
+            chromeInitialized = false;
+            return;
+        }
+        if (!chromeInitialized) {
+            chromeInitialized = true;
+            chromeCandidatesShown = showCandidates;
+            toolbarScrollView.setVisibility(showCandidates
+                    ? View.GONE : View.VISIBLE);
+            candidateBar.setVisibility(showCandidates
+                    ? View.VISIBLE : View.GONE);
+            toolbarScrollView.setAlpha(1f);
+            candidateBar.setAlpha(1f);
+            toolbarScrollView.setTranslationY(0);
+            candidateBar.setTranslationY(0);
+            return;
+        }
+        if (showCandidates == chromeCandidatesShown) return;
+        chromeCandidatesShown = showCandidates;
+        View incoming = showCandidates
+                ? candidateBar : toolbarScrollView;
+        View outgoing = showCandidates
+                ? toolbarScrollView : candidateBar;
+        incoming.animate().cancel();
+        outgoing.animate().cancel();
+        incoming.setVisibility(View.VISIBLE);
+        incoming.setAlpha(0f);
+        incoming.setTranslationY(Ui.dp(this, 10));
+        incoming.animate().alpha(1f).translationY(0)
+                .setDuration(170).start();
+        outgoing.animate().alpha(0f)
+                .translationY(-Ui.dp(this, 6))
+                .setDuration(140)
+                .withEndAction(() -> {
+                    outgoing.setVisibility(View.GONE);
+                    outgoing.setAlpha(1f);
+                    outgoing.setTranslationY(0);
+                }).start();
     }
 
     // ------------------------------------------------------------ toolbar
@@ -535,10 +802,12 @@ public class YangImeService extends InputMethodService {
         button.setClickable(true);
         button.setFocusable(false);
         button.setOnClickListener(v -> action.run());
+        attachPressFeedback(button, KEY_WHITE, 999);
         return button;
     }
 
     private void switchMode(int newMode) {
+        candidateExpanded = false;
         mode = newMode;
         if (!listening) statusText = "";
         refreshAll();
@@ -564,6 +833,11 @@ public class YangImeService extends InputMethodService {
     private void rebuildBody() {
         if (body == null) return;
         body.removeAllViews();
+        if (candidateExpanded && hasBuffer()) {
+            body.addView(expandedCandidateGrid());
+            animateBodyIn();
+            return;
+        }
         switch (mode) {
             case MODE_NUM:
                 body.addView(numberPad());
@@ -600,6 +874,85 @@ public class YangImeService extends InputMethodService {
                         ? t9Pad() : qwertyPad(false));
                 break;
         }
+        animateBodyIn();
+    }
+
+    /** Panels slide/fade in; same-mode rebuilds (height
+     *  adjust, shift toggle) stay still. */
+    private void animateBodyIn() {
+        boolean changed = mode != lastBodyMode
+                || candidateExpanded != lastExpanded;
+        lastBodyMode = mode;
+        lastExpanded = candidateExpanded;
+        if (!changed || body == null) return;
+        body.animate().cancel();
+        body.setAlpha(0f);
+        body.setTranslationY(Ui.dp(this, 14));
+        body.animate().alpha(1f).translationY(0)
+                .setDuration(180).start();
+    }
+
+    /** Expanded candidate grid (tap ⌄ in the candidate
+     *  bar): all candidates wrapped, first highlighted,
+     *  picking one consumes only its segment and the grid
+     *  stays open while a remainder is still composing. */
+    private View expandedCandidateGrid() {
+        LinearLayout pad = new LinearLayout(this);
+        pad.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout header = keyRow();
+        header.addView(key("收起 ⌃", 1.2f, KEY_GREY, () -> {
+            candidateExpanded = false;
+            rebuildBody();
+            updateCandidates();
+        }));
+        header.addView(key(composing.length() > 0
+                        ? ImeEngine.segmentDisplay(
+                                composing.toString(), false,
+                                learning())
+                        : ImeEngine.segmentDisplay(
+                                t9Digits.toString(), true,
+                                learning(), t9Filter),
+                2.6f, KEY_WHITE, () -> {
+                }));
+        header.addView(deleteKey(1.2f, KEY_GREY));
+        pad.addView(header);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Ui.dp(this, keyHeightDp() * 3 + 12)));
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        List<ImeEngine.Candidate> candidates =
+                currentCandidates();
+        int screenW = getResources().getDisplayMetrics()
+                .widthPixels - Ui.dp(this, 16);
+        LinearLayout row = keyRow();
+        int rowWidth = 0;
+        for (int i = 0; i < candidates.size(); i++) {
+            ImeEngine.Candidate candidate = candidates.get(i);
+            int chipWidth = Ui.dp(this,
+                    30 + candidate.text.length() * 19);
+            if (rowWidth > 0 && rowWidth + chipWidth > screenW) {
+                grid.addView(row);
+                row = keyRow();
+                rowWidth = 0;
+            }
+            rowWidth += chipWidth;
+            TextView chip = candidateChip(candidate.text,
+                    i == 0, () -> commitCandidate(candidate));
+            LinearLayout.LayoutParams params =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            Ui.dp(this, 46));
+            params.setMargins(Ui.dp(this, 3), Ui.dp(this, 3),
+                    Ui.dp(this, 3), Ui.dp(this, 3));
+            chip.setLayoutParams(params);
+            row.addView(chip);
+        }
+        grid.addView(row);
+        scroll.addView(grid);
+        pad.addView(scroll);
+        return pad;
     }
 
     private int keyHeightDp() {
@@ -626,6 +979,7 @@ public class YangImeService extends InputMethodService {
         key.setClickable(true);
         key.setFocusable(false);
         key.setOnClickListener(v -> action.run());
+        attachPressFeedback(key, style, 10);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
                 0, Ui.dp(this, keyHeightDp()), weight);
         int margin = Ui.dp(this, 3);
@@ -648,6 +1002,7 @@ public class YangImeService extends InputMethodService {
                 Typeface.NORMAL));
         // Long press commits the digit itself.
         key.setOnLongClickListener(v -> {
+            haptic(v);
             if (hasBuffer()) commitFirstCandidate();
             commit(String.valueOf(digit));
             return true;
@@ -655,18 +1010,41 @@ public class YangImeService extends InputMethodService {
         return key;
     }
 
+    /** Delete: tap deletes one unit; long-press repeats
+     *  with acceleration (420ms delay, then 110ms -> 38ms
+     *  interval). Replaces the old long-press-clears-all,
+     *  which destroyed whole compositions by accident. */
     private TextView deleteKey(float weight, int style) {
         TextView key = key("⌫", weight, style, this::onDelete);
-        key.setOnLongClickListener(v -> {
-            if (hasBuffer()) {
-                clearBuffers();
-            } else {
-                InputConnection ic = getCurrentInputConnection();
-                if (ic != null) ic.deleteSurroundingText(20, 0);
-                currentWord.setLength(0);
+        final int[] interval = {110};
+        final int[] repeats = {0};
+        final Runnable[] repeat = new Runnable[1];
+        repeat[0] = () -> {
+            onDelete();
+            repeats[0]++;
+            if (repeats[0] % 3 == 0) haptic(key);
+            interval[0] = Math.max(38,
+                    (int) (interval[0] * 0.82f));
+            handler.postDelayed(repeat[0], interval[0]);
+        };
+        key.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    pressVisual(v, style, 10, true);
+                    haptic(v);
+                    interval[0] = 110;
+                    repeats[0] = 0;
+                    onDelete();
+                    handler.postDelayed(repeat[0], 420);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    handler.removeCallbacks(repeat[0]);
+                    pressVisual(v, style, 10, false);
+                    return true;
+                default:
+                    return true;
             }
-            updateCandidates();
-            return true;
         });
         return key;
     }
@@ -674,35 +1052,68 @@ public class YangImeService extends InputMethodService {
     /**
      * Space key with mic: short press = space / first
      * candidate; long press (350ms) starts voice recording,
-     * releasing stops and the result commits (WeChat style).
+     * releasing stops and the result commits (WeChat style);
+     * horizontal slide moves the text cursor (one step per
+     * 24dp, haptic tick per step) when not composing.
      */
     private TextView spaceKey(float weight) {
         TextView key = key("🎙 空格", weight, KEY_WHITE, () -> {
         });
         key.setTextSize(15);
         final boolean[] longFired = {false};
+        final boolean[] sliding = {false};
+        final float[] downX = {0};
+        final int[] lastSteps = {0};
         final Runnable longPress = () -> {
             longFired[0] = true;
             spaceVoiceActive = true;
+            haptic(key);
             startVoice();
         };
         key.setOnTouchListener((v, event) -> {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     longFired[0] = false;
+                    sliding[0] = false;
+                    downX[0] = event.getX();
+                    lastSteps[0] = 0;
+                    pressVisual(v, KEY_WHITE, 10, true);
+                    haptic(v);
                     handler.postDelayed(longPress, 350);
                     return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = event.getX() - downX[0];
+                    int stepPx = Ui.dp(this, 24);
+                    if (!longFired[0]
+                            && Math.abs(dx) > stepPx) {
+                        handler.removeCallbacks(longPress);
+                        if (!hasBuffer()) sliding[0] = true;
+                    }
+                    if (sliding[0]) {
+                        int steps = (int) (dx / stepPx);
+                        while (steps != lastSteps[0]) {
+                            int dir = steps > lastSteps[0]
+                                    ? 1 : -1;
+                            moveCursor(dir);
+                            haptic(v);
+                            lastSteps[0] += dir;
+                        }
+                    }
+                    return true;
+                }
                 case MotionEvent.ACTION_UP:
                     handler.removeCallbacks(longPress);
+                    pressVisual(v, KEY_WHITE, 10, false);
                     if (longFired[0]) {
                         spaceVoiceActive = false;
                         stopVoice();
-                    } else {
+                    } else if (!sliding[0]) {
                         onSpace();
                     }
                     return true;
                 case MotionEvent.ACTION_CANCEL:
                     handler.removeCallbacks(longPress);
+                    pressVisual(v, KEY_WHITE, 10, false);
                     if (longFired[0]) {
                         spaceVoiceActive = false;
                         stopVoice();
@@ -713,6 +1124,16 @@ public class YangImeService extends InputMethodService {
             }
         });
         return key;
+    }
+
+    private void moveCursor(int dir) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        int code = dir > 0 ? KeyEvent.KEYCODE_DPAD_RIGHT
+                : KeyEvent.KEYCODE_DPAD_LEFT;
+        ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, code));
+        ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, code));
+        currentWord.setLength(0);
     }
 
     // ------------------------------------------------------------ T9 pad
@@ -796,11 +1217,7 @@ public class YangImeService extends InputMethodService {
             }
             for (int i = 0; i < rows[r].length(); i++) {
                 char c = rows[r].charAt(i);
-                String label = (shift || caps)
-                        ? String.valueOf(Character.toUpperCase(c))
-                        : String.valueOf(c);
-                row.addView(key(label, 1f, KEY_WHITE,
-                        () -> onLetter(c)));
+                row.addView(letterKey(c));
             }
             if (r == 1) row.addView(spacer(0.5f));
             if (r == 2) row.addView(deleteKey(1.5f, KEY_GREY));
@@ -827,6 +1244,86 @@ public class YangImeService extends InputMethodService {
         bottom.addView(key("换行", 1.4f, KEY_GREY, this::onEnter));
         pad.addView(bottom);
         return pad;
+    }
+
+    /** Swipe-up / long-press symbol for each 26-key letter
+     *  (top row digits, home row punctuation). */
+    private static final String LETTER_SYMBOLS =
+            "q1 w2 e3 r4 t5 y6 u7 i8 o9 p0 "
+            + "a@ s# d￥ f% g& h* j- k+ l= "
+            + "z( x) c[ v] b{ n} m<";
+
+    private String symbolFor(char c) {
+        for (String pair : LETTER_SYMBOLS.split(" ")) {
+            if (pair.charAt(0) == c) return pair.substring(1);
+        }
+        return "";
+    }
+
+    /** 26-key letter: tap = letter, swipe up or long-press
+     *  (450ms) = the small symbol hinted on the key. */
+    private TextView letterKey(char c) {
+        String symbol = symbolFor(c);
+        String label = (shift || caps)
+                ? String.valueOf(Character.toUpperCase(c))
+                : String.valueOf(c);
+        SpannableString text = new SpannableString(
+                label + symbol);
+        text.setSpan(new RelativeSizeSpan(0.55f),
+                label.length(), text.length(),
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new ForegroundColorSpan(mutedColor()),
+                label.length(), text.length(),
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        TextView key = key(text, 1f, KEY_WHITE, () -> {
+        });
+        final boolean[] fired = {false};
+        final float[] downY = {0};
+        final Runnable longPress = () -> {
+            fired[0] = true;
+            haptic(key);
+            commitSymbol(symbol);
+        };
+        key.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    fired[0] = false;
+                    downY[0] = event.getY();
+                    pressVisual(v, KEY_WHITE, 10, true);
+                    haptic(v);
+                    handler.postDelayed(longPress, 450);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (!fired[0] && downY[0] - event.getY()
+                            > Ui.dp(this, 26)) {
+                        fired[0] = true;
+                        handler.removeCallbacks(longPress);
+                        haptic(v);
+                        commitSymbol(symbol);
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    handler.removeCallbacks(longPress);
+                    pressVisual(v, KEY_WHITE, 10, false);
+                    if (!fired[0]) onLetter(c);
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    handler.removeCallbacks(longPress);
+                    pressVisual(v, KEY_WHITE, 10, false);
+                    return true;
+                default:
+                    return true;
+            }
+        });
+        return key;
+    }
+
+    private void commitSymbol(String symbol) {
+        if (symbol == null || symbol.isEmpty()) return;
+        if (hasBuffer()) commitFirstCandidate();
+        commit(symbol);
+        currentWord.setLength(0);
+        updateCandidates();
     }
 
     private View spacer(float weight) {
@@ -935,6 +1432,7 @@ public class YangImeService extends InputMethodService {
         card.setClickable(true);
         card.setFocusable(false);
         card.setOnClickListener(v -> action.run());
+        attachPressFeedback(card, KEY_WHITE, 16);
         TextView iconView = new TextView(this);
         iconView.setText(icon);
         iconView.setTextSize(26);
@@ -1137,6 +1635,7 @@ public class YangImeService extends InputMethodService {
             row.setClickable(true);
             row.setFocusable(false);
             row.setOnClickListener(v -> commit(item));
+            attachPressFeedback(row, KEY_WHITE, 10);
             if (deletableCustom) {
                 row.setOnLongClickListener(v -> {
                     removeCustomPhrase(item);
@@ -1227,6 +1726,8 @@ public class YangImeService extends InputMethodService {
             chip.setLayoutParams(params);
             chip.setClickable(true);
             chip.setFocusable(false);
+            attachPressFeedback(chip, component.equals(handComponent)
+                    ? KEY_ACCENT : KEY_WHITE, 999);
             chip.setOnClickListener(v -> {
                 handComponent = component.equals(handComponent)
                         ? "" : component;
@@ -1312,6 +1813,23 @@ public class YangImeService extends InputMethodService {
         system.addView(key("麦克风权限", 1.5f, KEY_WHITE,
                 this::openAppSettings));
         pad.addView(system);
+        LinearLayout feel = keyRow();
+        feel.addView(key("震动反馈 " + (hapticsEnabled
+                        ? "开" : "关"), 1.5f,
+                hapticsEnabled ? KEY_ACCENT : KEY_WHITE, () -> {
+                    hapticsEnabled = !hapticsEnabled;
+                    prefs.edit().putBoolean("haptics",
+                            hapticsEnabled).apply();
+                    rebuildBody();
+                }));
+        feel.addView(key("清除选词学习", 1.5f, KEY_WHITE, () -> {
+            learned.clear();
+            learningVersion++;
+            prefs.edit().remove("ime_learned").apply();
+            statusText = "选词学习已清除";
+            updateCandidates();
+        }));
+        pad.addView(feel);
         pad.addView(voiceModelSection());
         ScrollView scroll = new ScrollView(this);
         scroll.setLayoutParams(new LinearLayout.LayoutParams(
@@ -1487,6 +2005,15 @@ public class YangImeService extends InputMethodService {
     }
 
     private void onDelete() {
+        onDeleteInternal();
+        if (candidateExpanded) {
+            if (!hasBuffer()) candidateExpanded = false;
+            rebuildBody();
+            updateCandidates();
+        }
+    }
+
+    private void onDeleteInternal() {
         if (t9Digits.length() > 0) {
             t9Digits.deleteCharAt(t9Digits.length() - 1);
             t9Filter = "";
@@ -1513,20 +2040,33 @@ public class YangImeService extends InputMethodService {
         updateCandidates();
     }
 
-    private List<String> currentCandidates() {
+    /** Engine candidates for the current buffer (cached:
+     *  updateCandidates + expanded grid ask repeatedly). */
+    private List<ImeEngine.Candidate> currentCandidates() {
+        String key = t9Digits + "|" + composing + "|"
+                + t9Filter + "|" + learningVersion;
+        if (key.equals(candidateCacheKey)
+                && candidateCache != null) {
+            return candidateCache;
+        }
+        List<ImeEngine.Candidate> result;
         if (t9Digits.length() > 0) {
-            return ImeDictionary.t9Candidates(
-                    t9Digits.toString(), t9Filter);
+            result = ImeEngine.t9Candidates(
+                    t9Digits.toString(), t9Filter, learning());
+        } else if (composing.length() > 0) {
+            result = ImeEngine.pinyinCandidates(
+                    composing.toString(), learning());
+        } else {
+            result = new ArrayList<>();
         }
-        if (composing.length() > 0) {
-            return ImeDictionary.pinyinCandidates(
-                    composing.toString());
-        }
-        return new ArrayList<>();
+        candidateCacheKey = key;
+        candidateCache = result;
+        return result;
     }
 
     private void commitFirstCandidate() {
-        List<String> candidates = currentCandidates();
+        List<ImeEngine.Candidate> candidates =
+                currentCandidates();
         if (!candidates.isEmpty()) {
             commitCandidate(candidates.get(0));
         } else if (composing.length() > 0) {
@@ -1540,9 +2080,28 @@ public class YangImeService extends InputMethodService {
         }
     }
 
-    private void commitCandidate(String candidate) {
-        clearBuffers();
-        commit(candidate);
+    /** Pick a candidate: commit it, learn it, and consume
+     *  ONLY its segment — the remainder keeps composing and
+     *  immediately produces fresh candidates. */
+    private void commitCandidate(ImeEngine.Candidate candidate) {
+        learnWord(candidate.text);
+        if (t9Digits.length() > 0) {
+            int consumed = Math.min(candidate.consumed,
+                    t9Digits.length());
+            t9Digits.delete(0, consumed);
+            t9Filter = "";
+        } else if (composing.length() > 0) {
+            int consumed = Math.min(candidate.consumed,
+                    composing.length());
+            composing.delete(0, consumed);
+        }
+        commit(candidate.text);
+        if (!hasBuffer()) {
+            candidateExpanded = false;
+            if (body != null && lastExpanded) rebuildBody();
+        } else if (candidateExpanded) {
+            rebuildBody();
+        }
         updateCandidates();
     }
 
@@ -1619,44 +2178,83 @@ public class YangImeService extends InputMethodService {
     private void updateCandidates() {
         if (candidateRow == null || statusView == null) return;
         candidateRow.removeAllViews();
-        List<String> candidates = new ArrayList<>();
         String status = statusText;
         if (t9Digits.length() > 0) {
-            status = t9Filter.isEmpty()
-                    ? t9Digits.toString() : t9Filter;
+            status = ImeEngine.segmentDisplay(
+                    t9Digits.toString(), true, learning(),
+                    t9Filter);
             // Spelling filter chips first.
-            for (String spelling : ImeDictionary.t9Spellings(
+            for (String spelling : ImeEngine.t9Spellings(
                     t9Digits.toString())) {
                 candidateRow.addView(spellingChip(spelling));
             }
-            candidates = currentCandidates();
-            if (candidates.isEmpty()) {
-                candidates = new ArrayList<>();
-                candidates.add(t9Digits.toString());
+            List<ImeEngine.Candidate> candidates =
+                    currentCandidates();
+            for (int i = 0; i < candidates.size(); i++) {
+                ImeEngine.Candidate candidate = candidates.get(i);
+                candidateRow.addView(candidateChip(candidate.text,
+                        i == 0,
+                        () -> commitCandidate(candidate)));
             }
         } else if (composing.length() > 0) {
-            status = composing.toString();
-            candidates = currentCandidates();
+            status = ImeEngine.segmentDisplay(
+                    composing.toString(), false, learning());
+            List<ImeEngine.Candidate> candidates =
+                    currentCandidates();
+            for (int i = 0; i < candidates.size(); i++) {
+                ImeEngine.Candidate candidate = candidates.get(i);
+                candidateRow.addView(candidateChip(candidate.text,
+                        i == 0,
+                        () -> commitCandidate(candidate)));
+            }
         } else if (mode == MODE_EN && currentWord.length() > 0) {
             status = currentWord.toString();
-            candidates = ImeDictionary.englishCandidates(
-                    currentWord.toString());
+            List<String> candidates = ImeDictionary
+                    .englishCandidates(currentWord.toString());
             if (candidates.isEmpty() && statusText.isEmpty()) {
                 status = "";
             }
+            for (int i = 0; i < candidates.size(); i++) {
+                String candidate = candidates.get(i);
+                candidateRow.addView(candidateChip(candidate,
+                        i == 0, () -> {
+                            InputConnection ic =
+                                    getCurrentInputConnection();
+                            if (ic != null
+                                    && currentWord.length() > 0) {
+                                ic.deleteSurroundingText(
+                                        currentWord.length(), 0);
+                            }
+                            currentWord.setLength(0);
+                            commit(candidate + " ");
+                            updateCandidates();
+                        }));
+            }
         } else if (mode == MODE_HAND) {
-            int strokes = handView == null ? 0 : handView.strokeCount();
+            int strokes = handView == null ? 0
+                    : handView.strokeCount();
             status = strokes > 0 ? strokes + " 画"
                     + (handComponent.isEmpty()
                             ? "" : " · " + handComponent)
                     : handComponent.isEmpty()
                             ? "写字或选偏旁找字" : handComponent;
-            candidates = ImeDictionary.strokeCandidates(
-                    strokes, handComponent);
+            List<String> candidates = ImeDictionary
+                    .strokeCandidates(strokes, handComponent);
+            for (int i = 0; i < candidates.size(); i++) {
+                String candidate = candidates.get(i);
+                candidateRow.addView(candidateChip(candidate,
+                        i == 0, () -> {
+                            commit(candidate);
+                            if (handView != null) handView.clear();
+                            handComponent = "";
+                            rebuildBody();
+                            updateCandidates();
+                        }));
+            }
         }
         statusView.setText(status);
-        for (String candidate : candidates) {
-            candidateRow.addView(candidateChip(candidate));
+        if (hasBuffer() && candidateScroll != null) {
+            candidateScroll.scrollTo(0, 0);
         }
         updateChrome();
     }
@@ -1670,8 +2268,9 @@ public class YangImeService extends InputMethodService {
         chip.setGravity(Gravity.CENTER);
         chip.setPadding(Ui.dp(this, 9), Ui.dp(this, 5),
                 Ui.dp(this, 9), Ui.dp(this, 5));
-        chip.setBackground(keyBg(spelling.equals(t9Filter)
-                ? KEY_ACCENT : KEY_GREY, 999));
+        int style = spelling.equals(t9Filter)
+                ? KEY_ACCENT : KEY_GREY;
+        chip.setBackground(keyBg(style, 999));
         LinearLayout.LayoutParams params =
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1685,18 +2284,29 @@ public class YangImeService extends InputMethodService {
             t9Filter = spelling.equals(t9Filter) ? "" : spelling;
             updateCandidates();
         });
+        attachPressFeedback(chip, style, 999);
         return chip;
     }
 
-    private TextView candidateChip(String candidate) {
+    /** Candidate chip; the first candidate is highlighted
+     *  (accent + bold) because space picks it. Chips fade/
+     *  rise in with a small stagger on every refresh. */
+    private TextView candidateChip(String candidate,
+                                   boolean first,
+                                   Runnable action) {
         TextView chip = new TextView(this);
         chip.setText(candidate);
         chip.setTextSize(17);
         chip.setTextColor(inkColor());
+        if (first) {
+            chip.setTypeface(Typeface.create(
+                    "sans-serif-medium", Typeface.BOLD));
+        }
         chip.setGravity(Gravity.CENTER);
         chip.setPadding(Ui.dp(this, 12), Ui.dp(this, 6),
                 Ui.dp(this, 12), Ui.dp(this, 6));
-        chip.setBackground(keyBg(KEY_WHITE, 10));
+        int style = first ? KEY_ACCENT : KEY_WHITE;
+        chip.setBackground(keyBg(style, 10));
         chip.setElevation(Ui.dp(this, 1));
         LinearLayout.LayoutParams params =
                 new LinearLayout.LayoutParams(
@@ -1707,26 +2317,12 @@ public class YangImeService extends InputMethodService {
         chip.setLayoutParams(params);
         chip.setClickable(true);
         chip.setFocusable(false);
-        chip.setOnClickListener(v -> {
-            if (mode == MODE_EN) {
-                InputConnection ic = getCurrentInputConnection();
-                if (ic != null && currentWord.length() > 0) {
-                    ic.deleteSurroundingText(
-                            currentWord.length(), 0);
-                }
-                currentWord.setLength(0);
-                commit(candidate + " ");
-                updateCandidates();
-            } else if (mode == MODE_HAND) {
-                commit(candidate);
-                if (handView != null) handView.clear();
-                handComponent = "";
-                rebuildBody();
-                updateCandidates();
-            } else {
-                commitCandidate(candidate);
-            }
-        });
+        chip.setOnClickListener(v -> action.run());
+        attachPressFeedback(chip, style, 10);
+        chip.setAlpha(0f);
+        chip.setTranslationY(Ui.dp(this, 6));
+        chip.animate().alpha(1f).translationY(0)
+                .setDuration(130).start();
         return chip;
     }
 
@@ -1756,20 +2352,54 @@ public class YangImeService extends InputMethodService {
         }
     }
 
+    private void toast(String text) {
+        try {
+            Toast.makeText(this, text, Toast.LENGTH_SHORT)
+                    .show();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Remove a partial-result composing preview without
+     *  committing it (error / cancel path). */
+    private void clearVoicePreview() {
+        if (!voicePreview) return;
+        voicePreview = false;
+        InputConnection ic = getCurrentInputConnection();
+        if (ic != null) {
+            try {
+                ic.setComposingText("", 1);
+                ic.finishComposingText();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     /**
-     * System SpeechRecognizer voice input. Fixes vs 6.1:
-     * RECORD_AUDIO runtime permission is checked first (an IME
-     * cannot request it, so we say so and open app settings);
-     * a fresh recognizer is created per session and destroyed
-     * on result/error (a reused one sticks in ERROR_CLIENT /
-     * busy); error codes map to plain Chinese; results commit
-     * through the verified commit() path. Offline model engine
-     * is not linked yet — never pretend otherwise.
+     * System SpeechRecognizer voice input, fixed end to end:
+     * RECORD_AUDIO checked first with a guided fix (an IME
+     * cannot request it, so status tap opens app settings);
+     * on-device recognizer preferred on API 31+ with the
+     * regular service as fallback; a fresh recognizer per
+     * session, destroyed on result/error (a reused one sticks
+     * in ERROR_CLIENT/busy); busy and language errors retry
+     * once; RMS drives the waveform; partial results preview
+     * live as composing text and the final result replaces
+     * the preview; a 20s watchdog stops a stuck session;
+     * errors map to plain Chinese. Offline model engine is
+     * not linked yet — never pretend otherwise.
      */
     private void startVoice() {
+        voiceRetryUsed = false;
+        voiceForceRegular = false;
+        startVoiceInternal();
+    }
+
+    private void startVoiceInternal() {
         if (listening) return;
         if (!hasMicPermission()) {
-            statusText = "麦克风权限未开，点状态栏去开启";
+            statusText = "麦克风权限未开，点这里去开启";
+            toast("麦克风权限未开，点状态栏去开启");
             updateCandidates();
             statusView.setOnClickListener(v -> openAppSettings());
             return;
@@ -1780,24 +2410,36 @@ public class YangImeService extends InputMethodService {
                 updateCandidates();
             }
         });
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            statusText = "系统语音识别不可用（无识别服务）";
+        boolean onDeviceAvailable = Build.VERSION.SDK_INT >= 31
+                && SpeechRecognizer
+                        .isOnDeviceRecognitionAvailable(this);
+        boolean regularAvailable = SpeechRecognizer
+                .isRecognitionAvailable(this);
+        if (!onDeviceAvailable && !regularAvailable) {
+            statusText = "系统语音识别不可用（无识别服务），"
+                    + "先用键盘输入";
+            toast("系统语音识别不可用（离线引擎未接入）");
             updateCandidates();
             return;
         }
         destroyRecognizer();
+        recognizerOnDevice = onDeviceAvailable
+                && !voiceForceRegular;
         try {
-            recognizer = SpeechRecognizer
-                    .createSpeechRecognizer(this);
+            recognizer = recognizerOnDevice
+                    ? SpeechRecognizer
+                            .createOnDeviceSpeechRecognizer(this)
+                    : SpeechRecognizer
+                            .createSpeechRecognizer(this);
         } catch (Throwable e) {
-            statusText = "语音识别启动失败";
+            statusText = "语音识别启动失败，再试一次";
             updateCandidates();
             return;
         }
         recognizer.setRecognitionListener(new RecognitionListener() {
             @Override
             public void onReadyForSpeech(Bundle params) {
-                statusText = "请说话…（松手/点停止结束）";
+                statusText = "请说话…";
                 updateCandidates();
             }
 
@@ -1809,6 +2451,7 @@ public class YangImeService extends InputMethodService {
 
             @Override
             public void onRmsChanged(float rmsdB) {
+                if (waveView != null) waveView.setLevel(rmsdB);
             }
 
             @Override
@@ -1825,8 +2468,33 @@ public class YangImeService extends InputMethodService {
             public void onError(int error) {
                 listening = false;
                 spaceVoiceActive = false;
-                statusText = voiceErrorText(error);
+                clearVoicePreview();
                 destroyRecognizer();
+                // On-device recognizer without a zh model:
+                // fall back to the regular service once.
+                if (recognizerOnDevice && !voiceRetryUsed
+                        && (error == SpeechRecognizer
+                                .ERROR_LANGUAGE_UNAVAILABLE
+                        || error == SpeechRecognizer
+                                .ERROR_LANGUAGE_NOT_SUPPORTED)) {
+                    voiceRetryUsed = true;
+                    voiceForceRegular = true;
+                    statusText = "离线识别不可用，切换系统语音…";
+                    updateCandidates();
+                    startVoiceInternal();
+                    return;
+                }
+                if (!voiceRetryUsed && error == SpeechRecognizer
+                        .ERROR_RECOGNIZER_BUSY) {
+                    voiceRetryUsed = true;
+                    statusText = "语音识别忙，马上重试…";
+                    updateCandidates();
+                    handler.postDelayed(
+                            YangImeService.this::startVoiceInternal,
+                            450);
+                    return;
+                }
+                statusText = voiceErrorText(error);
                 rebuildToolbar();
                 updateCandidates();
             }
@@ -1841,9 +2509,23 @@ public class YangImeService extends InputMethodService {
                 statusText = "";
                 if (texts != null && !texts.isEmpty()
                         && !texts.get(0).trim().isEmpty()) {
+                    String text = texts.get(0).trim();
                     if (hasBuffer()) clearBuffers();
-                    commit(texts.get(0).trim());
+                    InputConnection ic =
+                            getCurrentInputConnection();
+                    if (voicePreview && ic != null) {
+                        // Final text replaces the live preview.
+                        voicePreview = false;
+                        ic.beginBatchEdit();
+                        boolean ok = ic.commitText(text, 1);
+                        ic.endBatchEdit();
+                        if (!ok) commit(text);
+                    } else {
+                        voicePreview = false;
+                        commit(text);
+                    }
                 } else {
+                    clearVoicePreview();
                     statusText = "没听清，再试一次";
                 }
                 destroyRecognizer();
@@ -1856,8 +2538,22 @@ public class YangImeService extends InputMethodService {
                 ArrayList<String> texts = partialResults == null
                         ? null : partialResults.getStringArrayList(
                                 SpeechRecognizer.RESULTS_RECOGNITION);
-                if (texts != null && !texts.isEmpty()) {
-                    statusText = texts.get(0);
+                if (texts != null && !texts.isEmpty()
+                        && !texts.get(0).trim().isEmpty()) {
+                    String partial = texts.get(0).trim();
+                    statusText = partial;
+                    // Live preview in the editor as composing
+                    // text; replaced by the final result.
+                    InputConnection ic =
+                            getCurrentInputConnection();
+                    if (ic != null && !hasBuffer()) {
+                        try {
+                            if (ic.setComposingText(partial, 1)) {
+                                voicePreview = true;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
                     updateCandidates();
                 }
             }
@@ -1876,20 +2572,29 @@ public class YangImeService extends InputMethodService {
         intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
         intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE,
                 getPackageName());
+        if (recognizerOnDevice) {
+            intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE,
+                    true);
+        }
         try {
             recognizer.startListening(intent);
             listening = true;
             voiceStartedAt = System.currentTimeMillis();
+            handler.removeCallbacks(voiceWatchdog);
+            handler.postDelayed(voiceWatchdog, 20000);
             boolean offlineReady = voiceModels.isReady(
                     voiceModels.selectedId())
                     && VoiceModelManager.RUNTIME_LINKED;
             statusText = offlineReady
-                    ? "请说话…" : "请说话…（系统语音）";
+                    ? "请说话…"
+                    : recognizerOnDevice
+                            ? "请说话…（端侧识别）"
+                            : "请说话…（系统语音）";
             rebuildToolbar();
             updateCandidates();
         } catch (Throwable e) {
             listening = false;
-            statusText = "语音识别启动失败";
+            statusText = "语音识别启动失败，再试一次";
             destroyRecognizer();
             updateCandidates();
         }
@@ -1913,6 +2618,14 @@ public class YangImeService extends InputMethodService {
             case SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED:
             case SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE:
                 return "系统语音不支持当前语言";
+            case SpeechRecognizer.ERROR_CLIENT:
+                return "语音服务异常，再试一次";
+            case SpeechRecognizer.ERROR_SERVER:
+                return "语音服务器异常，稍后再试";
+            case SpeechRecognizer.ERROR_TOO_MANY_REQUESTS:
+                return "语音请求太频繁，稍后再试";
+            case SpeechRecognizer.ERROR_SERVER_DISCONNECTED:
+                return "语音服务断开，再试一次";
             default:
                 return "语音识别失败，可重试";
         }
@@ -1938,6 +2651,8 @@ public class YangImeService extends InputMethodService {
             try {
                 recognizer.stopListening();
                 statusText = "识别中…";
+                handler.removeCallbacks(voiceStopTimeout);
+                handler.postDelayed(voiceStopTimeout, 3000);
                 updateCandidates();
                 return;
             } catch (Throwable ignored) {
@@ -1947,6 +2662,9 @@ public class YangImeService extends InputMethodService {
     }
 
     private void destroyRecognizer() {
+        handler.removeCallbacks(voiceWatchdog);
+        handler.removeCallbacks(voiceStopTimeout);
+        if (waveView != null) waveView.reset();
         if (recognizer != null) {
             try {
                 recognizer.cancel();
@@ -2042,6 +2760,54 @@ public class YangImeService extends InputMethodService {
             for (String value : values) array.put(value);
             prefs.edit().putString(key, array.toString()).apply();
         } catch (Throwable ignored) {
+        }
+    }
+
+    // ------------------------------------------------------------ voice waveform
+
+    /** Live RMS waveform shown in the candidate bar while
+     *  listening: 24 bars scrolling left, height from
+     *  onRmsChanged, decaying to a flat line in silence. */
+    private class WaveView extends View {
+        private final float[] levels = new float[24];
+        private final Paint paint =
+                new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        WaveView(Context context) {
+            super(context);
+            paint.setColor(dark() ? 0xFF5FE0B8 : 0xFF1FA97A);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        void setLevel(float rmsdB) {
+            // SpeechRecognizer RMS is roughly -2..10 dB.
+            float level = Math.max(0.06f,
+                    Math.min(1f, (rmsdB + 2f) / 12f));
+            System.arraycopy(levels, 1, levels, 0,
+                    levels.length - 1);
+            levels[levels.length - 1] = level;
+            invalidate();
+        }
+
+        void reset() {
+            Arrays.fill(levels, 0f);
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            float w = getWidth();
+            float h = getHeight();
+            float step = w / levels.length;
+            paint.setStrokeWidth(Math.max(2f, step * 0.45f));
+            for (int i = 0; i < levels.length; i++) {
+                float level = Math.max(0.06f, levels[i]);
+                float barH = level * (h - Ui.dp(getContext(), 4));
+                float x = step * i + step / 2f;
+                canvas.drawLine(x, (h - barH) / 2f,
+                        x, (h + barH) / 2f, paint);
+            }
         }
     }
 

@@ -1,0 +1,738 @@
+package com.yang.controller.ime;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * YANG 输入法引擎 6.3 — original native implementation.
+ *
+ * Architecture borrowed (not code) from studying rime/librime
+ * (segmentor -> translator -> dictionary/user-dict), trime
+ * and fcitx5-android: the input is first segmented into a
+ * lattice of syllable / word / abbreviation / unfinished-tail
+ * edges, then a k-best dynamic-programming pass over that
+ * lattice produces whole-sentence candidates first, followed
+ * by first-segment word candidates.
+ *
+ * The 6.2 root bug was whole-string dictionary matching:
+ * after 2-3 syllables no key matched the full buffer, so
+ * candidates vanished, and picking a candidate cleared the
+ * whole buffer. Here every {@link Candidate} carries
+ * {@code consumed} — how many input units (pinyin letters or
+ * T9 digits) it accounts for — so picking a word only eats
+ * its own segment and the remainder immediately re-segments
+ * and keeps producing candidates. A long sentence therefore
+ * never runs out of candidates: the best path always covers
+ * the entire buffer (an unfinished final syllable and even a
+ * raw-letter fallback edge guarantee a complete path).
+ *
+ * Pure Java, no Android dependencies, so it can be compiled
+ * and unit-tested off-device.
+ */
+final class ImeEngine {
+
+    private ImeEngine() {
+    }
+
+    /** One candidate: text plus how much input it consumes. */
+    static final class Candidate {
+        final String text;
+        /** Pinyin letters (26-key) or digits (T9) consumed. */
+        final int consumed;
+        final double score;
+
+        Candidate(String text, int consumed, double score) {
+            this.text = text;
+            this.consumed = consumed;
+            this.score = score;
+        }
+
+        @Override
+        public String toString() {
+            return text + "(" + consumed + ")";
+        }
+    }
+
+    /** User word-frequency learning (选词调频), backed by
+     *  SharedPreferences in the service. */
+    interface Learning {
+        int count(String text);
+    }
+
+    private static final Learning NO_LEARNING = text -> 0;
+
+    // ------------------------------------------------------------ indexes
+
+    private static boolean built;
+    private static final Set<String> SYLLABLES = new HashSet<>();
+    private static final Map<String, Double> SYLLABLE_PRIOR =
+            new HashMap<>();
+    /** Proper prefix of a key -> keys having that prefix. */
+    private static final Map<String, List<String>> PREFIX_KEYS =
+            new HashMap<>();
+    /** Word initials （简拼， e.g. "nh") -> word entries. */
+    private static final Map<String, List<WordEntry>> INITIALS =
+            new HashMap<>();
+    /** T9 signature -> dictionary keys with that signature. */
+    private static final Map<String, List<String>> SIG_KEYS =
+            new HashMap<>();
+    /** Proper prefix of a T9 signature -> keys. */
+    private static final Map<String, List<String>> SIG_PREFIX_KEYS =
+            new HashMap<>();
+    /** T9 signature of word initials -> word entries. */
+    private static final Map<String, List<WordEntry>>
+            INITIALS_SIG = new HashMap<>();
+    private static int maxKeyLen;
+    private static final Map<String, Integer> KEY_ORDER =
+            new HashMap<>();
+
+    private static final class WordEntry {
+        final String key;
+        final String text;
+        final int rank;
+        final int order;
+
+        WordEntry(String key, String text, int rank, int order) {
+            this.key = key;
+            this.text = text;
+            this.rank = rank;
+            this.order = order;
+        }
+    }
+
+    /** Ultra-common syllables get a prior so e.g. T9 "64"
+     *  ranks 你 (ni) above 米 (mi); dictionary order alone is
+     *  alphabetical, not frequency. */
+    private static final String PRIOR_SYLLABLES =
+            "de le shi wo ni ta zai you he ren zhe zhong da "
+            + "shang guo ge dao shuo yao qu lai kan hao mei "
+            + "dou hui neng dui xiang qian hou li jiu ye hai "
+            + "ba bei rang gei cong zi xiao duo shen me zen "
+            + "na li jin tian ming wan zao dian mai dong xi "
+            + "jia gong zuo xue sheng lao shi peng you ma "
+            + "ba ba jie mei ge di nv hai zi qian shou ji "
+            + "dian hua wei xin zhi fu bao kuai di ding dan "
+            + "xian xie xin xing xue yan yang yao ye yi yin "
+            + "ying yong yu yuan yue yun zao wan ye jian "
+            + "jiao jie jin jing jiu ju jue jun kai kan kao "
+            + "ke kong kou ku kuai kuan lai lan lang lao le "
+            + "lei leng li lian liang liao lie lin ling liu "
+            + "long lou lu lun luo ma mai man mang mao mei "
+            + "men meng mi mian miao min ming mo mou mu na "
+            + "nai nan nang nao nei nen neng nian niang "
+            + "niao nin ning niu nong nuan nuo ou pa pai "
+            + "pan pang pao pei pen peng pi pian piao pin "
+            + "ping po pu qi qia qian qiang qiao qie qin "
+            + "qing qiu qu quan que qun ran rang rao re ren "
+            + "ri rong rou ru ruan rui run ruo sa sai san "
+            + "sang sao se sen sha shai shan shang shao she "
+            + "shen sheng shi shou shu shua shuai shuang "
+            + "shui shun shuo si song sou su suan sui sun "
+            + "suo tai tan tang tao te teng ti tian tiao "
+            + "tie ting tong tou tu tuan tui tun tuo wa "
+            + "wai wan wang wei wen weng wo wu xi xia xiang "
+            + "xiao xu xuan xun ya yun za zai zan zang zao "
+            + "ze zen zeng zha zhai zhan zhang zhao zhe zhen "
+            + "zheng zhi zhong zhou zhu zhua zhuai zhuan "
+            + "zhuang zhui zhun zhuo zi zong zou zu zuan "
+            + "zui zun zuo";
+
+    private static synchronized void build() {
+        if (built) return;
+        built = true;
+        for (String s : ImeDictionary.SYLLABLES.split(" ")) {
+            if (!s.isEmpty()) SYLLABLES.add(s);
+        }
+        String[] priors = PRIOR_SYLLABLES.split(" ");
+        for (int i = 0; i < priors.length; i++) {
+            SYLLABLE_PRIOR.putIfAbsent(priors[i],
+                    Math.max(0.0, 1.2 - i * 0.012));
+        }
+        int order = 0;
+        for (Map.Entry<String, String> entry
+                : ImeDictionary.PINYIN.entrySet()) {
+            String key = entry.getKey();
+            KEY_ORDER.put(key, order);
+            maxKeyLen = Math.max(maxKeyLen, key.length());
+            for (int i = 1; i < key.length(); i++) {
+                PREFIX_KEYS.computeIfAbsent(key.substring(0, i),
+                        k -> new ArrayList<>()).add(key);
+            }
+            String sig = ImeDictionary.t9Signature(key);
+            SIG_KEYS.computeIfAbsent(sig,
+                    k -> new ArrayList<>()).add(key);
+            for (int i = 1; i < sig.length(); i++) {
+                SIG_PREFIX_KEYS.computeIfAbsent(sig.substring(0, i),
+                        k -> new ArrayList<>()).add(key);
+            }
+            String[] texts = entry.getValue().split(" ");
+            List<List<String>> segmentations = segmentations(key);
+            if (!segmentations.isEmpty()
+                    && segmentations.get(0).size() >= 2) {
+                Set<String> seenInitials = new HashSet<>();
+                for (List<String> seg : segmentations) {
+                    StringBuilder initials = new StringBuilder();
+                    for (String syllable : seg) {
+                        initials.append(syllable.charAt(0));
+                    }
+                    if (!seenInitials.add(initials.toString())) {
+                        continue;
+                    }
+                    for (int rank = 0; rank < texts.length; rank++) {
+                        if (texts[rank].length() < 2) continue;
+                        WordEntry word = new WordEntry(key,
+                                texts[rank], rank, order);
+                        INITIALS.computeIfAbsent(
+                                initials.toString(),
+                                k -> new ArrayList<>()).add(word);
+                        INITIALS_SIG.computeIfAbsent(
+                                ImeDictionary.t9Signature(
+                                        initials.toString()),
+                                k -> new ArrayList<>()).add(word);
+                    }
+                }
+            }
+            order++;
+        }
+        Comparator<String> byLenPriorOrder = (a, b) -> {
+            if (a.length() != b.length()) {
+                return a.length() - b.length();
+            }
+            double pa = SYLLABLE_PRIOR.getOrDefault(a, 0.0);
+            double pb = SYLLABLE_PRIOR.getOrDefault(b, 0.0);
+            if (pa != pb) return Double.compare(pb, pa);
+            return KEY_ORDER.getOrDefault(a, 0)
+                    - KEY_ORDER.getOrDefault(b, 0);
+        };
+        for (List<String> keys : PREFIX_KEYS.values()) {
+            keys.sort(byLenPriorOrder);
+        }
+        for (List<String> keys : SIG_PREFIX_KEYS.values()) {
+            keys.sort(byLenPriorOrder);
+        }
+        Comparator<WordEntry> byRankOrder = (a, b) -> {
+            if (a.rank != b.rank) return a.rank - b.rank;
+            return a.order - b.order;
+        };
+        for (List<WordEntry> words : INITIALS.values()) {
+            words.sort(byRankOrder);
+        }
+        for (List<WordEntry> words : INITIALS_SIG.values()) {
+            words.sort(byRankOrder);
+        }
+    }
+
+    /** Syllable segmentations of a dictionary key, longest
+     *  syllables first, keeping only minimum-count ones
+     *  （方案 -> fang+an, not fan+gan; both are 2 syllables,
+     *  longest-first ordering prefers fang). */
+    private static List<List<String>> segmentations(String key) {
+        List<List<String>> out = new ArrayList<>();
+        segmentDfs(key, 0, new ArrayList<>(), out);
+        if (out.isEmpty()) return out;
+        int min = Integer.MAX_VALUE;
+        for (List<String> seg : out) min = Math.min(min, seg.size());
+        List<List<String>> kept = new ArrayList<>();
+        for (List<String> seg : out) {
+            if (seg.size() == min && kept.size() < 4) kept.add(seg);
+        }
+        return kept;
+    }
+
+    private static void segmentDfs(String key, int pos,
+                                   List<String> current,
+                                   List<List<String>> out) {
+        if (out.size() >= 8) return;
+        if (pos == key.length()) {
+            out.add(new ArrayList<>(current));
+            return;
+        }
+        for (int len = Math.min(6, key.length() - pos);
+                len >= 1; len--) {
+            String syllable = key.substring(pos, pos + len);
+            if (SYLLABLES.contains(syllable)) {
+                current.add(syllable);
+                segmentDfs(key, pos + len, current, out);
+                current.remove(current.size() - 1);
+            }
+        }
+    }
+
+    /** Composition display segment: wo'xiang, not woxiang. */
+    private static String displayForKey(String key) {
+        List<List<String>> segs = segmentations(key);
+        if (segs.isEmpty()) return key;
+        return String.join("'", segs.get(0));
+    }
+
+    private static String firstSyllable(String key) {
+        List<List<String>> segs = segmentations(key);
+        if (!segs.isEmpty() && !segs.get(0).isEmpty()) {
+            return segs.get(0).get(0);
+        }
+        return key;
+    }
+
+    // ------------------------------------------------------------ lattice
+
+    private static final class Edge {
+        final String text;
+        final int consumed;
+        final double score;
+        /** Full spelling of the segment (dict key / initials). */
+        final String spelling;
+        final String firstSyllable;
+        /** Segment as shown in the composition display. */
+        final String display;
+
+        Edge(String text, int consumed, double score,
+             String spelling, String firstSyllable,
+             String display) {
+            this.text = text;
+            this.consumed = consumed;
+            this.score = score;
+            this.spelling = spelling;
+            this.firstSyllable = firstSyllable;
+            this.display = display;
+        }
+    }
+
+    private static double freqBonus(int rank) {
+        // 2.2 (not 3): rank-0 frequency must not nearly
+        // cancel the -3.5 segment penalty, or fragmented
+        // syllable chains （子+啊+你） beat one syllable （想）
+        // in T9 signature collisions.
+        return 2.2 / (1.0 + rank * 0.7);
+    }
+
+    private static double learnBonus(Learning learning,
+                                     String text) {
+        int count = learning == null ? 0 : learning.count(text);
+        if (count <= 0) return 0;
+        return Math.min(8.0, 2.0 * Math.log1p(count));
+    }
+
+    /**
+     * Edge score, tuned so whole paths over the same input
+     * compare sensibly: a per-segment penalty makes word
+     * edges beat syllable-by-syllable （你好 > 你+好）, while
+     * not rewarding raw character count （先 > 西+安 for
+     * "xian"). Rank, syllable prior and user learning break
+     * the remaining ties.
+     */
+    private static double edgeScore(String key, String text,
+                                    int rank, double typeBonus,
+                                    Learning learning) {
+        double score = freqBonus(rank) - 3.5 + typeBonus;
+        if (text.length() >= 2) {
+            // Capped: a long 简拼 word （麻烦你了 via mfnl)
+            // must not outscore exact segmentation.
+            score += 1.5 + 0.8 * Math.min(2, text.length() - 1);
+        }
+        if (text.length() >= 2 && SYLLABLES.contains(key)) {
+            // Word candidate merged into a syllable key
+            // (xian -> 西安） is rare; 先 must stay first.
+            score -= 1.0;
+        }
+        if (SYLLABLES.contains(key)) {
+            score += SYLLABLE_PRIOR.getOrDefault(key, 0.0)
+                    / (1.0 + rank);
+        }
+        score += learnBonus(learning, text);
+        return score;
+    }
+
+    private static void addDictEdges(List<Edge> edges, String key,
+                                     int consumed, int rankCap,
+                                     double typeBonus,
+                                     String display,
+                                     Learning learning) {
+        String value = ImeDictionary.PINYIN.get(key);
+        if (value == null) return;
+        String[] texts = value.split(" ");
+        String first = firstSyllable(key);
+        for (int rank = 0; rank < Math.min(rankCap, texts.length);
+                rank++) {
+            edges.add(new Edge(texts[rank], consumed,
+                    edgeScore(key, texts[rank], rank, typeBonus,
+                            learning),
+                    key, first, display));
+        }
+    }
+
+    private static List<Edge> pinyinEdges(String input, int pos,
+                                          Learning learning) {
+        List<Edge> edges = new ArrayList<>();
+        int n = input.length();
+        int maxLen = Math.min(maxKeyLen, n - pos);
+        // Exact syllable / word keys.
+        for (int len = 1; len <= maxLen; len++) {
+            String key = input.substring(pos, pos + len);
+            if (ImeDictionary.PINYIN.containsKey(key)) {
+                boolean word = !SYLLABLES.contains(key);
+                addDictEdges(edges, key, len, 24,
+                        word ? 2.0 : 0.0, displayForKey(key),
+                        learning);
+            }
+        }
+        // 简拼： initials of a word (nh -> 你好）. Skipped
+        // when the input is clearly full pinyin continuing
+        // (ch + i in chifan must not offer 窗户 via "ch"),
+        // and penalized so exact syllables/words win ties.
+        for (int len = 2; len <= Math.min(6, n - pos); len++) {
+            String initials = input.substring(pos, pos + len);
+            if (pos + len < n
+                    && "aeiouv".indexOf(input.charAt(pos + len)) >= 0
+                    && PREFIX_KEYS.containsKey(initials)) {
+                continue;
+            }
+            List<WordEntry> words = INITIALS.get(initials);
+            if (words == null) continue;
+            int added = 0;
+            Set<String> seen = new HashSet<>();
+            for (WordEntry word : words) {
+                if (!seen.add(word.text)) continue;
+                edges.add(new Edge(word.text, len,
+                        edgeScore(word.key, word.text, word.rank,
+                                -2.5, learning),
+                        input.substring(pos, pos + len),
+                        firstSyllable(word.key),
+                        input.substring(pos, pos + len)));
+                if (++added >= 10) break;
+            }
+        }
+        // Unfinished tail: the rest of the input is a proper
+        // prefix of a longer key (niha -> 你好， n -> 你）.
+        String rest = input.substring(pos);
+        List<String> prefixed = PREFIX_KEYS.get(rest);
+        if (prefixed != null) {
+            int keys = 0;
+            // If the rest already forms a complete syllable/
+            // word, a longer speculative word is much less
+            // likely (hao -> 好, not 好吃; niha -> 你好).
+            double exactPenalty = ImeDictionary.PINYIN
+                    .containsKey(rest) ? -2.5 : 0;
+            for (String key : prefixed) {
+                double penalty = -1.5 + exactPenalty
+                        - 0.4 * (key.length() - rest.length());
+                addDictEdges(edges, key, rest.length(), 3,
+                        SYLLABLES.contains(key) ? penalty
+                                : penalty + 2.0,
+                        rest, learning);
+                if (++keys >= 8) break;
+            }
+        }
+        // Raw fallback guarantees a complete path always.
+        edges.add(new Edge(input.substring(pos, pos + 1), 1, -30,
+                input.substring(pos, pos + 1),
+                input.substring(pos, pos + 1),
+                input.substring(pos, pos + 1)));
+        return edges;
+    }
+
+    private static List<Edge> t9Edges(String digits, int pos,
+                                      Learning learning) {
+        List<Edge> edges = new ArrayList<>();
+        int n = digits.length();
+        int maxLen = Math.min(maxKeyLen, n - pos);
+        // Exact T9 signature matches (64426 -> nihao 你好）.
+        for (int len = 1; len <= maxLen; len++) {
+            List<String> keys = SIG_KEYS.get(
+                    digits.substring(pos, pos + len));
+            if (keys == null) continue;
+            for (String key : keys) {
+                boolean word = !SYLLABLES.contains(key);
+                // T9 word bonus is far lower than pinyin's:
+                // digit signatures collide （像素 xiangsu vs
+                // 想去 xiangqu share 9426478), so a colliding
+                // word must not beat a common syllable chain.
+                addDictEdges(edges, key, len, 12,
+                        word ? -2.0 : 0.0, displayForKey(key),
+                        learning);
+            }
+        }
+        // 简拼 by digit signature of initials (94 -> zg 中国）.
+        for (int len = 2; len <= Math.min(6, n - pos); len++) {
+            List<WordEntry> words = INITIALS_SIG.get(
+                    digits.substring(pos, pos + len));
+            if (words == null) continue;
+            int added = 0;
+            Set<String> seen = new HashSet<>();
+            for (WordEntry word : words) {
+                if (!seen.add(word.text)) continue;
+                edges.add(new Edge(word.text, len,
+                        edgeScore(word.key, word.text, word.rank,
+                                -3.5, learning),
+                        word.key, firstSyllable(word.key),
+                        displayForKey(word.key)));
+                if (++added >= 8) break;
+            }
+        }
+        // Unfinished tail: remaining digits prefix a signature.
+        String rest = digits.substring(pos);
+        List<String> prefixed = SIG_PREFIX_KEYS.get(rest);
+        if (prefixed != null) {
+            int keys = 0;
+            double exactPenalty = SIG_KEYS.containsKey(rest)
+                    ? -2.5 : 0;
+            for (String key : prefixed) {
+                int sigLen = ImeDictionary.t9Signature(key)
+                        .length();
+                double penalty = -1.5 + exactPenalty
+                        - 0.4 * (sigLen - rest.length());
+                addDictEdges(edges, key, rest.length(), 3,
+                        SYLLABLES.contains(key) ? penalty
+                                : penalty - 2.0,
+                        displayForKey(key), learning);
+                if (++keys >= 8) break;
+            }
+        }
+        edges.add(new Edge(digits.substring(pos, pos + 1), 1, -30,
+                digits.substring(pos, pos + 1),
+                digits.substring(pos, pos + 1),
+                digits.substring(pos, pos + 1)));
+        return edges;
+    }
+
+    // ------------------------------------------------------------ k-best DP
+
+    private static final class Path {
+        final String text;
+        final double score;
+        final int firstConsumed;
+        final String firstSpelling;
+        final String firstSyllable;
+        final String display;
+
+        Path(String text, double score, int firstConsumed,
+             String firstSpelling, String firstSyllable,
+             String display) {
+            this.text = text;
+            this.score = score;
+            this.firstConsumed = firstConsumed;
+            this.firstSpelling = firstSpelling;
+            this.firstSyllable = firstSyllable;
+            this.display = display;
+        }
+    }
+
+    private static List<Path> bestPaths(String input, boolean t9,
+                                        Learning learning) {
+        return bestPaths(input, t9, learning, "");
+    }
+
+    private static List<Path> bestPaths(String input, boolean t9,
+                                        Learning learning,
+                                        String firstFilter) {
+        int n = input.length();
+        @SuppressWarnings("unchecked")
+        List<Path>[] dp = new List[n + 1];
+        dp[n] = new ArrayList<>();
+        dp[n].add(new Path("", 0, 0, "", "", ""));
+        for (int pos = n - 1; pos >= 0; pos--) {
+            List<Edge> edges = t9
+                    ? t9Edges(input, pos, learning)
+                    : pinyinEdges(input, pos, learning);
+            List<Path> merged = new ArrayList<>();
+            for (Edge edge : edges) {
+                // T9 spelling filter applies inside the DP so
+                // filtered sentence paths are not crowded out
+                // of the unfiltered top-10.
+                if (pos == 0 && firstFilter != null
+                        && !firstFilter.isEmpty()
+                        && !matchesFilter(edge.spelling,
+                                edge.firstSyllable, firstFilter)) {
+                    continue;
+                }
+                List<Path> tails = dp[pos + edge.consumed];
+                if (tails == null) continue;
+                int tailCap = Math.min(6, tails.size());
+                for (int i = 0; i < tailCap; i++) {
+                    Path tail = tails.get(i);
+                    merged.add(new Path(edge.text + tail.text,
+                            edge.score + tail.score,
+                            edge.consumed, edge.spelling,
+                            edge.firstSyllable,
+                            tail.display.isEmpty()
+                                    ? edge.display
+                                    : edge.display + "'"
+                                            + tail.display));
+                }
+            }
+            merged.sort((a, b) -> Double.compare(b.score, a.score));
+            List<Path> kept = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            for (Path path : merged) {
+                if (!seen.add(path.text)) continue;
+                kept.add(path);
+                if (kept.size() >= 10) break;
+            }
+            dp[pos] = kept;
+        }
+        return dp[0] == null ? new ArrayList<>() : dp[0];
+    }
+
+    private static List<Candidate> assemble(String input,
+                                            boolean t9,
+                                            String filter,
+                                            Learning learning) {
+        build();
+        List<Candidate> out = new ArrayList<>();
+        if (input == null || input.isEmpty()) return out;
+        if (learning == null) learning = NO_LEARNING;
+        List<Edge> firstEdges = t9
+                ? t9Edges(input, 0, learning)
+                : pinyinEdges(input, 0, learning);
+        // Segment alternatives: longer consumption first
+        // among near-equal scores （买 over 简拼 那个 in T9).
+        firstEdges.sort((a, b) -> Double.compare(
+                b.score + 0.3 * b.consumed,
+                a.score + 0.3 * a.consumed));
+
+        boolean useFilter = filter != null && !filter.isEmpty();
+        if (useFilter) {
+            boolean any = false;
+            for (Edge edge : firstEdges) {
+                if (matchesFilter(edge.spelling,
+                        edge.firstSyllable, filter)) {
+                    any = true;
+                    break;
+                }
+            }
+            // A stale filter must never leave zero candidates.
+            useFilter = any;
+        }
+        List<Path> paths = bestPaths(input, t9, learning,
+                useFilter ? filter : "");
+
+        Map<String, Candidate> byText = new LinkedHashMap<>();
+        // 1) Whole-sentence best paths first (space picks #1).
+        int sentenceCap = input.length() <= 3 ? 10 : 4;
+        int sentences = 0;
+        for (Path path : paths) {
+            if (useFilter && !matchesFilter(path.firstSpelling,
+                    path.firstSyllable, filter)) {
+                continue;
+            }
+            if (byText.putIfAbsent(path.text, new Candidate(
+                    path.text, input.length(), path.score)) == null) {
+                sentences++;
+            }
+            if (sentences >= sentenceCap) break;
+        }
+        // 2) First-segment words: picking one consumes only
+        //    its segment, the rest keeps composing.
+        int segments = 0;
+        for (Edge edge : firstEdges) {
+            if (edge.score <= -30) continue; // raw fallback
+            if (useFilter && !matchesFilter(edge.spelling,
+                    edge.firstSyllable, filter)) {
+                continue;
+            }
+            if (byText.putIfAbsent(edge.text, new Candidate(
+                    edge.text, edge.consumed, edge.score)) == null) {
+                segments++;
+            }
+            if (segments >= 28) break;
+        }
+        out.addAll(byText.values());
+        if (out.isEmpty()) {
+            out.add(new Candidate(input, input.length(), -30));
+        }
+        return out;
+    }
+
+    private static boolean matchesFilter(String spelling,
+                                         String firstSyllable,
+                                         String filter) {
+        return filter.equals(spelling)
+                || filter.equals(firstSyllable);
+    }
+
+    // ------------------------------------------------------------ public API
+
+    static List<Candidate> pinyinCandidates(String input,
+                                            Learning learning) {
+        return assemble(input, false, "", learning);
+    }
+
+    static List<Candidate> t9Candidates(String digits,
+                                        String filter,
+                                        Learning learning) {
+        return assemble(digits, true, filter, learning);
+    }
+
+    /** Segmented composition display, e.g. wo'xiang'qu or
+     *  (T9) ni'hao, from the best path. */
+    static String segmentDisplay(String input, boolean t9,
+                                 Learning learning) {
+        return segmentDisplay(input, t9, learning, "");
+    }
+
+    static String segmentDisplay(String input, boolean t9,
+                                 Learning learning,
+                                 String filter) {
+        build();
+        if (input == null || input.isEmpty()) return "";
+        List<Path> paths = bestPaths(input, t9,
+                learning == null ? NO_LEARNING : learning,
+                filter == null ? "" : filter);
+        if (!paths.isEmpty() && !paths.get(0).display.isEmpty()) {
+            return paths.get(0).display;
+        }
+        return input;
+    }
+
+    /** T9 spelling filter chips: exact spellings for the
+     *  whole digit string first, then first-syllable
+     *  spellings whose signature prefixes the digits. */
+    static List<String> t9Spellings(String digits) {
+        build();
+        List<String> out = new ArrayList<>();
+        if (digits == null || digits.isEmpty()) return out;
+        Set<String> seen = new HashSet<>();
+        List<String> exact = SIG_KEYS.get(digits);
+        if (exact != null) {
+            List<String> sorted = new ArrayList<>(exact);
+            sorted.sort((a, b) -> {
+                boolean aw = !SYLLABLES.contains(a);
+                boolean bw = !SYLLABLES.contains(b);
+                if (aw != bw) return aw ? -1 : 1;
+                return Double.compare(
+                        SYLLABLE_PRIOR.getOrDefault(b, 0.0),
+                        SYLLABLE_PRIOR.getOrDefault(a, 0.0));
+            });
+            for (String key : sorted) {
+                if (seen.add(key)) out.add(key);
+                if (out.size() >= 4) break;
+            }
+        }
+        List<String> firstSyllables = new ArrayList<>();
+        for (String syllable : SYLLABLES) {
+            String sig = ImeDictionary.t9Signature(syllable);
+            if (sig.length() >= 2 && sig.length() < digits.length()
+                    && digits.startsWith(sig)) {
+                firstSyllables.add(syllable);
+            }
+        }
+        firstSyllables.sort((a, b) -> {
+            if (a.length() != b.length()) {
+                return b.length() - a.length();
+            }
+            return Double.compare(
+                    SYLLABLE_PRIOR.getOrDefault(b, 0.0),
+                    SYLLABLE_PRIOR.getOrDefault(a, 0.0));
+        });
+        for (String syllable : firstSyllables) {
+            if (seen.add(syllable)) out.add(syllable);
+            if (out.size() >= 10) break;
+        }
+        return out;
+    }
+}
