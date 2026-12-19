@@ -97,7 +97,15 @@ final class StatusReporter {
         body.put("lan_watching", LanServer.isWatching());
         body.put("relay_online", ShareLink.relayOnline);
         body.put("relay_viewers", ShareLink.relayViewers);
+        // Paired != connected, enabled != connected: report
+        // both layers from their real sources (pairing flag
+        // set only after a successful pair; system
+        // enabled-accessibility-services list), same sources
+        // Diagnostics uses for these field names.
+        body.put("adb_paired", AdbMode.isPaired(app));
         body.put("adb_connected", AdbMode.isConnected());
+        body.put("accessibility_enabled",
+                Controlled.accessibilityEnabled(app));
         body.put("accessibility_connected",
                 AgentAccessibilityService.isConnected());
         body.put("wake_method", Wake.lastMethod);

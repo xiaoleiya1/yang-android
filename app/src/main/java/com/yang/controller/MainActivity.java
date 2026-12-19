@@ -102,6 +102,9 @@ public class MainActivity extends Activity {
     private String grantSummary = "";
     private String pairMessage = "";
     private boolean pairWaiting;
+    /** Current 4-digit software pairing code ("" = fetching
+     *  or paired; only shown while unpaired). */
+    private String pairCode = "";
     private String adbMessage = "";
     /** Permission read-back, order matches permissionCard rows. */
     private boolean[] permissions = new boolean[14];
@@ -200,9 +203,30 @@ public class MainActivity extends Activity {
     // --- state --------------------------------------------------------------
 
     private void collect() {
-        paired = state(() -> Controlled.paired(this));
-        tokenExpired = !paired
-                && state(() -> Controlled.tokenExpired(this));
+        // One pairing-state snapshot drives both the display
+        // and the automatic code request, so they cannot
+        // disagree (e.g. 已配对 shown while a code is being
+        // fetched, or a code shown for an expired pairing
+        // labelled 未配对). ADB state is read separately
+        // below and never feeds this: ADB 已配对 does not
+        // make the software paired, and vice versa.
+        Controlled.PairState pairState;
+        try {
+            pairState = Controlled.pairState(this);
+        } catch (Throwable ignored) {
+            pairState = Controlled.PairState.UNPAIRED;
+        }
+        paired = pairState == Controlled.PairState.PAIRED;
+        tokenExpired = pairState == Controlled.PairState.EXPIRED;
+        if (!paired) {
+            // Automatic, non-blocking: fetch/refresh the
+            // 4-digit code (idempotent while a round runs).
+            try {
+                Controlled.ensurePairCode(this);
+            } catch (Throwable ignored) {
+            }
+        }
+        pairCode = paired ? "" : Controlled.pairCode();
         listener = state(() -> Controlled.listenerEnabled(this));
         listenerDisconnected = listener && !state(
                 () -> Controlled.listenerConnected(this));
@@ -255,6 +279,7 @@ public class MainActivity extends Activity {
         return paired + "|" + tokenExpired + "|" + listener
                 + "|" + granting + "|" + codeError
                 + "|" + pairMessage + "|" + pairWaiting
+                + "|" + pairCode
                 + "|" + adbMessage + "|" + permissions[10]
                 + "|" + control.active()
                 + "|" + control.relayOnline
@@ -387,7 +412,7 @@ public class MainActivity extends Activity {
         if (connected && !active && adb.paired) return null;
         String text = active ? "正在被控"
                 : connected ? "已连接"
-                : !paired ? (tokenExpired ? "配对已失效" : "未配对")
+                : !paired ? (tokenExpired ? "软件配对已失效" : "软件未配对")
                 : "重连中";
         TextView pill = Ui.title(this, text);
         pill.setTextSize(13);
@@ -462,7 +487,7 @@ public class MainActivity extends Activity {
         orbParams.gravity = Gravity.CENTER_HORIZONTAL;
         block.addView(orb, orbParams);
         String headline = control.active() ? "正在被控"
-                : !paired ? (tokenExpired ? "配对已失效" : "未配对")
+                : !paired ? (tokenExpired ? "软件配对已失效" : "软件未配对")
                 : connected ? "已连接 · 待命" : "重连中";
         TextView title = Ui.title(this, headline);
         title.setTextSize(21);
@@ -552,14 +577,20 @@ public class MainActivity extends Activity {
         return row;
     }
 
-    /** 配对 row: state, inline request/cancel, result line. */
+    /**
+     * 软件配对 row: 已配对, or the automatic 4-digit code in
+     * small muted text on the right (no button — the code is
+     * fetched/refreshed by itself while unpaired, expired
+     * included) with the iPhone entry hint below. This is the
+     * software pairing only; ADB pairing has its own card.
+     */
     private View pairingRow() {
         LinearLayout block = new LinearLayout(this);
         block.setOrientation(LinearLayout.VERTICAL);
         LinearLayout row = row();
         row.setPadding(0, Ui.dp(this, 11), 0, Ui.dp(this, 11));
         row.addView(paired ? neutralDot() : dot(false));
-        TextView name = Ui.title(this, "配对");
+        TextView name = Ui.title(this, "软件配对");
         name.setTextSize(15);
         name.setPadding(Ui.dp(this, 10), 0, 0, 0);
         row.addView(name, weight());
@@ -569,30 +600,28 @@ public class MainActivity extends Activity {
             state.setTextColor(Ui.accent(this));
             row.addView(state);
         } else {
-            TextView action = button(
-                    pairWaiting ? "取消"
-                            : tokenExpired ? "重新配对" : "请求配对",
-                    true);
-            action.setOnClickListener(v -> {
-                try {
-                    Controlled.requestPairing(this, this::refresh);
-                } catch (Throwable ignored) {
-                }
-                refresh();
-            });
-            row.addView(action);
+            TextView code = Ui.sub(this, "配对码 "
+                    + (pairCode.isEmpty() ? "----" : pairCode));
+            code.setTextSize(12);
+            code.setTextColor(Ui.muted(this));
+            row.addView(code);
         }
         block.addView(row);
-        // A 配对成功 from before the token expired must not
-        // sit under the re-pair row looking current.
-        String shownPairMessage = tokenExpired
-                && "配对成功".equals(pairMessage)
-                ? "配对已失效，请重新配对" : pairMessage;
-        if (!paired && !shownPairMessage.isEmpty()) {
-            TextView message = Ui.sub(this, shownPairMessage);
-            message.setTextSize(12);
-            message.setPadding(Ui.dp(this, 18), 0, 0, Ui.dp(this, 10));
-            block.addView(message);
+        if (!paired) {
+            TextView hint = Ui.sub(this,
+                    "在 iPhone 远程点 + 输入");
+            hint.setTextSize(11);
+            hint.setTextColor(Ui.muted(this));
+            hint.setPadding(Ui.dp(this, 18), 0, 0,
+                    pairMessage.isEmpty() ? Ui.dp(this, 10) : 0);
+            block.addView(hint);
+            if (!pairMessage.isEmpty()) {
+                TextView message = Ui.sub(this, pairMessage);
+                message.setTextSize(12);
+                message.setPadding(Ui.dp(this, 18), Ui.dp(this, 2),
+                        0, Ui.dp(this, 10));
+                block.addView(message);
+            }
         }
         return block;
     }

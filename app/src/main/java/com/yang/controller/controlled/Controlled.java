@@ -64,8 +64,13 @@ public final class Controlled {
             new AtomicBoolean(false);
 
     /** Inline pairing state for the settings page (no dialog):
-     *  "" idle, else the line shown next to 请求配对. */
+     *  "" idle, else a small failure line under the pairing
+     *  row (failures retry by themselves; there is no button). */
     static volatile String pairMessage = "";
+    /** Current 4-digit pairing code from pair-request, shown
+     *  small on the pairing row while unpaired; "" while a
+     *  fresh code is being fetched or once paired. */
+    static volatile String pairCode = "";
     /** Last ADB action result line for the ADB card. */
     static volatile String adbMessage = "";
 
@@ -107,13 +112,34 @@ public final class Controlled {
         // popup, results on the page below.
         OverlayStatus.ensure(app);
         PermissionAutoGrant.ensureAsync(app);
+        // Unpaired: fetch a 4-digit pairing code right away
+        // (no button); it refreshes itself on expiry.
+        ensurePairCode(app);
     }
 
     // ------------------------------------------------------------ status
 
+    /**
+     * Software pairing state — the single source of truth for
+     * both the status display and the automatic 4-digit code
+     * request, so the two can never disagree. Deliberately
+     * independent of ADB: ADB is the system-control channel
+     * (its paired/enabled/connected state lives in AdbStatus
+     * and is never gated on this), so "ADB 已配对但软件未配对"
+     * and "软件已配对但 ADB 未配对" are both real, distinct
+     * states. A present token wins over a stale expiry flag;
+     * expiry is only what a server 401 recorded (token
+     * cleared + flag set, atomically in ControlledStore).
+     */
+    public enum PairState { PAIRED, UNPAIRED, EXPIRED }
+
+    public static PairState pairState(Context context) {
+        return ControlledStore.pairState(context);
+    }
+
     /** Controlled pairing done (own token, not the controller's). */
     public static boolean paired(Context context) {
-        return !ControlledStore.token(context).isEmpty();
+        return pairState(context) == PairState.PAIRED;
     }
 
     public static boolean listenerEnabled(Context context) {
@@ -475,7 +501,7 @@ public final class Controlled {
     /** Pairing existed but the server rejected the token
      *  (401): the phone needs re-pairing, not first pairing. */
     public static boolean tokenExpired(Context context) {
-        return ControlledStore.tokenExpired(context);
+        return pairState(context) == PairState.EXPIRED;
     }
 
     public static boolean accessibilityHintDismissed(
@@ -1034,9 +1060,14 @@ public final class Controlled {
 
     // ------------------------------------------------------------ pairing
 
-    /** Inline pairing state line for the settings page. */
+    /** Inline pairing failure line for the settings page. */
     public static String pairMessage() {
         return pairMessage;
+    }
+
+    /** Current 4-digit pairing code ("" = fetching / paired). */
+    public static String pairCode() {
+        return pairCode;
     }
 
     public static boolean pairWaiting() {
@@ -1044,106 +1075,156 @@ public final class Controlled {
     }
 
     /**
-     * Pairing by request, inline on the settings page (no
-     * dialog): tap 请求配对, the iPhone gets a push and the
-     * owner approves there (Face ID); this polls for the
-     * token and the pairing row shows 等待 iPhone 确认… /
-     * 配对成功 / the failure reason. Tapping again while
-     * waiting cancels.
+     * Pairing by 4-digit code, fully automatic (5.5, no
+     * button): while unpaired, POST pair-request, show the
+     * returned code small on the pairing row, and poll
+     * pair-request/status for approval (the owner types the
+     * code on the iPhone remote page's + entry). On expiry
+     * (status expired or expires_in elapsed) a fresh code is
+     * requested automatically; rejection and network/rate
+     * failures likewise retry by themselves with a pause, so
+     * the page never needs a manual retry. Idempotent: one
+     * loop at a time, and it stops as soon as a token exists.
+     * The settings page picks code/state changes up on its
+     * per-second tick, so no callback is held here.
      */
-    public static void requestPairing(Activity activity,
-                                      Runnable onDone) {
-        if (PAIR_POLLING.get()) {
-            PAIR_POLLING.set(false);
-            pairMessage = "";
-            if (onDone != null) onDone.run();
+    public static void ensurePairCode(Context context) {
+        if (paired(context)) {
+            pairCode = "";
             return;
         }
-        pairMessage = "等待 iPhone 确认…";
-        pollPairing(activity, onDone);
-    }
-
-    private static void pollPairing(Activity activity,
-                                    Runnable onDone) {
         if (!PAIR_POLLING.compareAndSet(false, true)) return;
-        Context app = activity.getApplicationContext();
+        // Never show a stale code from an earlier round.
+        pairCode = "";
+        Context app = context.getApplicationContext();
         new Thread(() -> {
             try {
-                JSONObject payload = new JSONObject();
-                String deviceName = Settings.Global.getString(
-                        app.getContentResolver(),
-                        Settings.Global.DEVICE_NAME);
-                payload.put("name",
-                        deviceName == null ? "" : deviceName);
-                payload.put("model", Build.MODEL);
-                JSONObject created = postJson(
-                        "https://113.44.75.227/api/device/pair-request",
-                        payload, null);
-                String id = created.optString("id");
-                String secret = created.optString("secret");
-                if (id.isEmpty() || secret.isEmpty()) {
-                    PAIR_POLLING.set(false);
-                    pairMessage = created.optString("error",
-                            "请求失败，稍后再试");
-                    MAIN.post(() -> {
-                        if (onDone != null) onDone.run();
-                    });
-                    return;
+                while (!paired(app)) {
+                    if (!requestAndPollPairCode(app)) break;
                 }
-                long deadline = System.currentTimeMillis() + 300000;
-                while (PAIR_POLLING.get()
-                        && System.currentTimeMillis() < deadline) {
-                    Thread.sleep(2000);
-                    JSONObject statusPayload = new JSONObject();
-                    statusPayload.put("id", id);
-                    statusPayload.put("secret", secret);
-                    JSONObject status = postJson(
-                            "https://113.44.75.227"
-                                    + "/api/device/pair-request/status",
-                            statusPayload, null);
-                    String state = status.optString("state");
-                    if ("approved".equals(state)) {
-                        String token = status.optString("token");
-                        PAIR_POLLING.set(false);
-                        if (token.isEmpty()) break;
-                        ControlledStore.prefs(app).edit()
-                                .putString("token", token).apply();
-                        ControlledStore
-                                .clearTokenExpiredFlag(app);
-                        pairMessage = "配对成功";
-                        MAIN.post(() -> {
-                            reportApps(app);
-                            RemoteConfig.refreshNow();
-                            ShareLink.start(app);
-                            StandbyService.ensure(app, true);
-                            if (onDone != null) onDone.run();
-                        });
-                        return;
-                    }
-                    if ("rejected".equals(state)) {
-                        PAIR_POLLING.set(false);
-                        pairMessage = "配对被拒绝";
-                        MAIN.post(() -> {
-                            if (onDone != null) onDone.run();
-                        });
-                        return;
-                    }
-                    if ("expired".equals(state)) break;
-                }
-                if (PAIR_POLLING.getAndSet(false)) {
-                    pairMessage = "请求已过期，再试一次";
-                    MAIN.post(() -> {
-                        if (onDone != null) onDone.run();
-                    });
-                }
-            } catch (Exception e) {
+            } finally {
                 PAIR_POLLING.set(false);
-                pairMessage = "网络异常，检查网络后再试";
-                MAIN.post(() -> {
-                    if (onDone != null) onDone.run();
-                });
+                if (paired(app)) {
+                    pairCode = "";
+                    pairMessage = "";
+                }
             }
         }).start();
+    }
+
+    /**
+     * One pairing round: request a code, poll until approved
+     * / rejected / expired / failed.
+     *
+     * @return true to immediately start the next round (code
+     *         expired or was rejected/refreshed), false when
+     *         pairing completed or the loop should stop.
+     *         Failures pause inside before returning true.
+     */
+    private static boolean requestAndPollPairCode(Context app) {
+        JSONObject created;
+        try {
+            JSONObject payload = new JSONObject();
+            String deviceName = Settings.Global.getString(
+                    app.getContentResolver(),
+                    Settings.Global.DEVICE_NAME);
+            payload.put("name",
+                    deviceName == null ? "" : deviceName);
+            payload.put("model", Build.MODEL);
+            created = postJson(
+                    "https://113.44.75.227/api/device/pair-request",
+                    payload, null);
+        } catch (Exception e) {
+            pairCode = "";
+            pairMessage = "网络异常，自动重试中";
+            return sleepQuietly(15000);
+        }
+        String id = created.optString("id");
+        String secret = created.optString("secret");
+        if (id.isEmpty() || secret.isEmpty()) {
+            pairCode = "";
+            String error = created.optString("error");
+            pairMessage = error.isEmpty()
+                    ? "配对码获取失败，自动重试中" : error;
+            // Rate-limited: back off longer so the automatic
+            // retry does not keep the cap saturated.
+            return sleepQuietly(
+                    error.contains("频繁") ? 60000 : 15000);
+        }
+        pairCode = normalizePairCode(created.optString("code"));
+        pairMessage = "";
+        long expiresIn = created.optLong("expires_in", 300);
+        if (expiresIn <= 0) expiresIn = 300;
+        long deadline = System.currentTimeMillis()
+                + expiresIn * 1000L;
+        while (!paired(app)
+                && System.currentTimeMillis() < deadline) {
+            if (!sleepQuietly(2000)) return false;
+            JSONObject status;
+            try {
+                JSONObject statusPayload = new JSONObject();
+                statusPayload.put("id", id);
+                statusPayload.put("secret", secret);
+                status = postJson(
+                        "https://113.44.75.227"
+                                + "/api/device/pair-request/status",
+                        statusPayload, null);
+            } catch (Exception e) {
+                // Transient: keep showing the same code (the
+                // owner may be typing it) and keep polling
+                // until the code's own expiry.
+                pairMessage = "网络异常，自动重试中";
+                continue;
+            }
+            pairMessage = "";
+            String state = status.optString("state");
+            if ("approved".equals(state)) {
+                String token = status.optString("token");
+                if (token.isEmpty()) break;
+                ControlledStore.saveToken(app, token);
+                pairCode = "";
+                pairMessage = "";
+                MAIN.post(() -> {
+                    reportApps(app);
+                    RemoteConfig.refreshNow();
+                    ShareLink.start(app);
+                    StandbyService.ensure(app, true);
+                });
+                return false;
+            }
+            if ("rejected".equals(state)) {
+                pairCode = "";
+                pairMessage = "配对被拒绝，正在刷新配对码";
+                return sleepQuietly(3000);
+            }
+            if ("expired".equals(state)) break;
+        }
+        // Expired (or approved without a token): drop the old
+        // code and fetch a fresh one right away.
+        pairCode = "";
+        return !paired(app);
+    }
+
+    /** Server code as a 4-digit string: a JSON number loses
+     *  its leading zero (0123 -> 123), so pad digits back. */
+    private static String normalizePairCode(String code) {
+        String trimmed = code == null ? "" : code.trim();
+        if (trimmed.matches("\\d{1,4}")) {
+            return ("0000" + trimmed)
+                    .substring(trimmed.length());
+        }
+        return trimmed;
+    }
+
+    /** @return false when interrupted (loop should stop). */
+    private static boolean sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     private static JSONObject postJson(String url, JSONObject payload,

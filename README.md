@@ -26,7 +26,9 @@ iPhone 发起。包名 `com.yang.controller`（沿用合并版，保证覆盖安
   通道 `/api/update/android-controller`，文件名沿用 YangController.apk。
 - `controlled/` — 被控核心：通知监听转发、来电/短信、图标同步、
   屏幕共享待命（中继 + 局域网直连）、ADB 模式（通知栏配对、免弹窗
-  共享、ADB 注入控制）、请求配对（行内状态，无弹窗）、权限自动
+  共享、ADB 注入控制）、软件配对（未配对/失效时自动请求四位码，
+  行内小字显示，过期自动刷新，在 iPhone 远程点 + 输入；与 ADB
+  配对状态相互独立）、权限自动
   授予（PermissionAutoGrant）、被控悬浮窗（OverlayStatus：被控时
   显示谁在控制/干什么/开始时间/时长，可拖动，非被控隐藏）、
   远程配置。配对 token 存 `yang` preferences。

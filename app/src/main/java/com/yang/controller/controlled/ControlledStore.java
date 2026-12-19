@@ -35,10 +35,47 @@ final class ControlledStore {
         }
     }
 
+    /**
+     * Software pairing state in one synchronized snapshot:
+     * token present = PAIRED (a stale expiry flag left by an
+     * older build never overrides a live token), no token +
+     * expiry flag = EXPIRED (server 401'd the old token), no
+     * token + no flag = UNPAIRED (never paired / fresh
+     * install). Synchronized with saveToken/clearTokenExpired
+     * so a reader can never catch the token and the flag
+     * mid-transition and misreport the state.
+     */
+    static synchronized Controlled.PairState pairState(
+            Context context) {
+        try {
+            SharedPreferences prefs = prefs(context);
+            String token = prefs.getString("token", "");
+            if (token != null && !token.isEmpty()) {
+                return Controlled.PairState.PAIRED;
+            }
+            return prefs.getBoolean("token_expired", false)
+                    ? Controlled.PairState.EXPIRED
+                    : Controlled.PairState.UNPAIRED;
+        } catch (Throwable ignored) {
+            return Controlled.PairState.UNPAIRED;
+        }
+    }
+
+    /** Fresh pairing landed: store the token and clear any
+     *  old expiry note in the same edit, atomically. */
+    static synchronized void saveToken(Context context,
+                                       String token) {
+        try {
+            prefs(context).edit().putString("token", token)
+                    .putBoolean("token_expired", false).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** Drop a dead pairing token (server said 401). Remember
      *  that it expired, so the status page can say 配对已失效
      *  instead of looking like a never-paired phone. */
-    static void clearTokenExpired(Context context) {
+    static synchronized void clearTokenExpired(Context context) {
         try {
             prefs(context).edit().remove("token")
                     .putBoolean("token_expired", true).apply();
@@ -47,22 +84,8 @@ final class ControlledStore {
     }
 
     static boolean tokenExpired(Context context) {
-        try {
-            return token(context).isEmpty()
-                    && prefs(context)
-                            .getBoolean("token_expired", false);
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    /** Fresh pairing landed: any old expiry note is moot. */
-    static void clearTokenExpiredFlag(Context context) {
-        try {
-            prefs(context).edit()
-                    .putBoolean("token_expired", false).apply();
-        } catch (Throwable ignored) {
-        }
+        return pairState(context)
+                == Controlled.PairState.EXPIRED;
     }
 
     /** The optional accessibility hint on the status page can
