@@ -12,7 +12,9 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Typeface;
+import android.content.res.ColorStateList;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.inputmethodservice.InputMethodService;
 import android.os.Bundle;
 import android.os.Handler;
@@ -148,6 +150,7 @@ public class YangImeService extends InputMethodService {
     private SpeechRecognizer recognizer;
     private boolean listening;
     private boolean spaceVoiceActive;
+    private long voiceStartedAt;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private VoiceModelManager voiceModels;
     private ClipboardManager clipboard;
@@ -263,7 +266,7 @@ public class YangImeService extends InputMethodService {
     }
 
     private int baseColor() {
-        return dark() ? 0xFF1C1E22 : 0xFFEDEEF0;
+        return dark() ? 0xFF1C1E22 : 0xFFE9EBEF;
     }
 
     private int whiteKeyColor() {
@@ -271,7 +274,7 @@ public class YangImeService extends InputMethodService {
     }
 
     private int greyKeyColor() {
-        return dark() ? 0xFF3A3E46 : 0xFFD1D5DB;
+        return dark() ? 0xFF3A3E46 : 0xFFD3D7DE;
     }
 
     private int inkColor() {
@@ -293,6 +296,18 @@ public class YangImeService extends InputMethodService {
             bg.setColor(whiteKeyColor());
         }
         return bg;
+    }
+
+
+    /** Press ripple so every tap visibly lands (no more
+     *  "点了没反应" doubt). */
+    private void addRipple(View view, float radiusDp) {
+        GradientDrawable mask = new GradientDrawable();
+        mask.setCornerRadius(Ui.dp(this, radiusDp));
+        mask.setColor(Color.WHITE);
+        view.setForeground(new RippleDrawable(
+                ColorStateList.valueOf(dark()
+                        ? 0x33FFFFFF : 0x1F1F2328), null, mask));
     }
 
     // ------------------------------------------------------------ root / chrome
@@ -515,6 +530,7 @@ public class YangImeService extends InputMethodService {
                 Ui.dp(this, 4), Ui.dp(this, 4));
         button.setLayoutParams(params);
         button.setBackground(keyBg(KEY_WHITE, 999));
+        addRipple(button, 999);
         button.setElevation(Ui.dp(this, 1));
         button.setClickable(true);
         button.setFocusable(false);
@@ -605,6 +621,7 @@ public class YangImeService extends InputMethodService {
         key.setTextColor(inkColor());
         key.setGravity(Gravity.CENTER);
         key.setBackground(keyBg(style, 10));
+        addRipple(key, 10);
         key.setElevation(Ui.dp(this, 1));
         key.setClickable(true);
         key.setFocusable(false);
@@ -913,6 +930,7 @@ public class YangImeService extends InputMethodService {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER);
         card.setBackground(keyBg(KEY_WHITE, 16));
+        addRipple(card, 16);
         card.setElevation(Ui.dp(this, 1));
         card.setClickable(true);
         card.setFocusable(false);
@@ -1612,6 +1630,10 @@ public class YangImeService extends InputMethodService {
                 candidateRow.addView(spellingChip(spelling));
             }
             candidates = currentCandidates();
+            if (candidates.isEmpty()) {
+                candidates = new ArrayList<>();
+                candidates.add(t9Digits.toString());
+            }
         } else if (composing.length() > 0) {
             status = composing.toString();
             candidates = currentCandidates();
@@ -1857,6 +1879,7 @@ public class YangImeService extends InputMethodService {
         try {
             recognizer.startListening(intent);
             listening = true;
+            voiceStartedAt = System.currentTimeMillis();
             boolean offlineReady = voiceModels.isReady(
                     voiceModels.selectedId())
                     && VoiceModelManager.RUNTIME_LINKED;
@@ -1897,6 +1920,20 @@ public class YangImeService extends InputMethodService {
 
     /** Stop and let the recognizer deliver its result. */
     private void stopVoice() {
+        // Released almost immediately (short long-press):
+        // give the recognizer a moment or it errors NO_MATCH
+        // before hearing anything.
+        long held = System.currentTimeMillis() - voiceStartedAt;
+        if (listening && held < 700) {
+            statusText = "识别中…";
+            updateCandidates();
+            handler.postDelayed(this::stopVoiceNow, 700 - held);
+            return;
+        }
+        stopVoiceNow();
+    }
+
+    private void stopVoiceNow() {
         if (recognizer != null && listening) {
             try {
                 recognizer.stopListening();

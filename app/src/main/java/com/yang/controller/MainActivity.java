@@ -79,6 +79,8 @@ public class MainActivity extends Activity {
      *  cached gradients/animation survive (recreating it on
      *  every state flip was part of the 首页卡顿）. */
     private OrbView orbView;
+    private VoiceModelManager voiceModels;
+    private String actionMessage = "";
     /** YANG 输入法 enabled in system settings / currently
      *  selected (read every 4th collect, like notifications). */
     private boolean imeEnabled;
@@ -252,7 +254,6 @@ public class MainActivity extends Activity {
             permissions[10] = state(
                     () -> Controlled.notificationGranted(this));
         }
-        forceCollect = false;
         try {
             control = Controlled.controlStatus();
         } catch (Throwable ignored) {
@@ -263,9 +264,10 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
             adb = new Controlled.AdbStatus();
         }
-        if (collectCount % 4 == 1) {
+        if (forceCollect || collectCount % 4 == 1) {
             readImeState();
         }
+        forceCollect = false;
     }
 
     private String signature() {
@@ -281,6 +283,9 @@ public class MainActivity extends Activity {
                 + "|" + adb.wirelessDebuggingOn
                 + "|" + adb.paired + "|" + adb.enabled
                 + "|" + adb.connected + "|" + adb.connecting
+                + "|" + actionMessage + "|" + granting
+                + "|" + grantSummary + "|" + pendingPushes
+                + "|" + listenerDisconnected
                 + "|" + UpdateChecker.hasUpdate()
                 + "|" + UpdateChecker.statusText();
     }
@@ -360,7 +365,8 @@ public class MainActivity extends Activity {
         if (UpdateChecker.hasUpdate()) {
             version.setTextColor(Ui.accent(this));
         }
-        version.setPadding(0, Ui.dp(this, 20), 0, Ui.dp(this, 4));
+        version.setPadding(0, Ui.dp(this, 20), 0, Ui.dp(this, 16));
+        version.setMinHeight(Ui.dp(this, 48));
         version.setClickable(true);
         version.setOnClickListener(
                 v -> UpdateChecker.check(this, false));
@@ -445,7 +451,8 @@ public class MainActivity extends Activity {
         title.setGravity(Gravity.CENTER);
         block.addView(title, wrap());
         // One quiet line; granted permissions are silent.
-        String sub = granting ? "权限自动授予中…"
+        String sub = !actionMessage.isEmpty() ? actionMessage
+                : granting ? "权限自动授予中…"
                 : adb.connected ? "ADB 正常"
                 : adb.paired ? "ADB 待重新连接" : "";
         TextView subView = Ui.sub(this, sub);
@@ -613,7 +620,8 @@ public class MainActivity extends Activity {
             action.setOnClickListener(v -> {
                 try {
                     Controlled.reconnectAdb(this, this::refresh);
-                } catch (Throwable ignored) {
+                } catch (Throwable e) {
+                    actionMessage = "重新连接失败，再点一次";
                 }
                 refresh();
             });
@@ -685,7 +693,10 @@ public class MainActivity extends Activity {
         // 离线语音模型状态（只读一行；下载/切换/删除在
         // 输入法内「设置」页，未下载时语音走系统识别）。
         try {
-            VoiceModelManager models = new VoiceModelManager(this);
+            if (voiceModels == null) {
+                voiceModels = new VoiceModelManager(this);
+            }
+            VoiceModelManager models = voiceModels;
             TextView voiceLine = Ui.sub(this,
                     "离线语音：" + models.engineDescription()
                             + "（输入法设置里下载 SenseVoice/Zipformer）");
